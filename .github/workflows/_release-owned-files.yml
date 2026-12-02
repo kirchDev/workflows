@@ -23,13 +23,27 @@ name: Release-owned files (reusable)
 #   - the manifest itself;
 #   - each package's changelog — `changelog-path`, default `CHANGELOG.md`,
 #     unless `skip-changelog`;
-#   - the version its `release-type` owns, and only the version where the file
-#     holds more:
-#       node    package.json and package-lock.json   "version"
-#       rust    Cargo.toml                            [package] / [workspace.package] version
+#   - the version files its `release-type` writes — as the strategies of
+#     release-please v17.6.0, the one the pinned release-please-action
+#     bundles, write them — and only the version where the file holds more,
+#     so an ordinary dependency update still passes:
+#       node    package.json "version"; package-lock.json and
+#               npm-shrinkwrap.json "version" and packages[""].version;
+#               samples/package.json's dependency on the package;
+#               changelog.json at the root
+#       rust    the [package] version of Cargo.toml and of every workspace
+#               member's manifest, a path dependency's version on one of
+#               those crates, and their own entries in Cargo.lock
+#       python  pyproject.toml project.version / tool.poetry.version, the
+#               version in setup.cfg and setup.py, __version__ in the
+#               package's __init__.py and in every version.py;
+#               changelog.json at the root
+#       go      `const Version` in the configured `version-file`
 #       php     composer.json "version", and VERSION
 #       simple  `version-file`, default version.txt   whole file
-#     A type not listed here (go among them) owns no version file;
+#     TOML is compared as parsed values, so a spacing or quoting change
+#     passes; a TOML file this check cannot parse compares whole. A type not
+#     listed here owns no version file in this check;
 #   - every `extra-files` entry, as release-please updates it: the
 #     `x-release-please-*` marker lines of a generic file, plus the top-level
 #     "version" of a `.json` one or the `jsonpath` of a `json` entry. A
@@ -163,16 +177,169 @@ jobs:
                 return text;
               }
             };
-            const tomlKey = (tables, key) => (text) => {
-              let table = "";
-              const found = [];
-              for (const line of text.split("\n")) {
-                const header = line.match(/^\s*\[([^\[\]]+)\]\s*(#.*)?$/);
-                if (header) table = header[1].trim();
-                else if (tables.includes(table) && new RegExp(`^\\s*${key}\\s*[=.]`).test(line)) found.push(`${table}: ${line.trim()}`);
+            // A TOML reader for what the release-please strategies read and
+            // write: tables, arrays of tables, bare/quoted/dotted keys, strings,
+            // arrays and inline tables; any other value is kept as its text.
+            // No dependency to install here, so it is written out; whatever it
+            // cannot read throws, and the file then compares whole.
+            const toml = (source) => {
+              const text = source.replace(/^\uFEFF/, "");
+              const Q = String.fromCharCode(39);
+              const root = Object.create(null);
+              let at = 0;
+              const fail = () => {
+                throw new Error(`unsupported TOML at offset ${at}`);
+              };
+              const blank = () => {
+                while (text[at] === " " || text[at] === "\t") at++;
+              };
+              const space = () => {
+                for (;;) {
+                  blank();
+                  if (text[at] === "#") while (at < text.length && text[at] !== "\n") at++;
+                  if (text[at] !== "\n" && text[at] !== "\r") return;
+                  at++;
+                }
+              };
+              const string = () => {
+                const quote = text[at];
+                const fence = quote.repeat(3);
+                if (text.startsWith(fence, at)) {
+                  const end = text.indexOf(fence, at + 3);
+                  if (end < 0) fail();
+                  const raw = text.slice(at + 3, end);
+                  at = end + 3;
+                  while (text[at] === quote) at++;
+                  return raw;
+                }
+                let end = at + 1;
+                while (end < text.length && text[end] !== quote && text[end] !== "\n") end += quote === "\"" && text[end] === "\\" ? 2 : 1;
+                if (text[end] !== quote) fail();
+                const raw = text.slice(at + 1, end);
+                at = end + 1;
+                if (quote === Q) return raw;
+                try {
+                  return JSON.parse(`"${raw}"`);
+                } catch {
+                  return raw;
+                }
+              };
+              const key = () => {
+                const keys = [];
+                for (;;) {
+                  blank();
+                  if (text[at] === "\"" || text[at] === Q) keys.push(string());
+                  else {
+                    const bare = /[A-Za-z0-9_-]+/y;
+                    bare.lastIndex = at;
+                    const match = bare.exec(text);
+                    if (!match) fail();
+                    keys.push(match[0]);
+                    at = bare.lastIndex;
+                  }
+                  blank();
+                  if (text[at] !== ".") return keys;
+                  at++;
+                }
+              };
+              const table = (parent, name) => {
+                if (!Object.hasOwn(parent, name)) parent[name] = Object.create(null);
+                const value = parent[name];
+                const current = Array.isArray(value) ? value[value.length - 1] : value;
+                if (current === null || typeof current !== "object") fail();
+                return current;
+              };
+              const assign = (target, keys, value) => {
+                const last = keys.pop();
+                for (const name of keys) target = table(target, name);
+                target[last] = value;
+              };
+              const value = () => {
+                if (text[at] === "\"" || text[at] === Q) return string();
+                if (text[at] === "[") {
+                  at++;
+                  const list = [];
+                  for (;;) {
+                    space();
+                    if (text[at] === "]") break;
+                    list.push(value());
+                    space();
+                    if (text[at] === ",") at++;
+                    else if (text[at] !== "]") fail();
+                  }
+                  at++;
+                  return list;
+                }
+                if (text[at] === "{") {
+                  at++;
+                  const inline = Object.create(null);
+                  for (;;) {
+                    space();
+                    if (text[at] === "}") break;
+                    keyValue(inline);
+                    space();
+                    if (text[at] === ",") at++;
+                    else if (text[at] !== "}") fail();
+                  }
+                  at++;
+                  return inline;
+                }
+                const scalar = /[^\s,\]}#]+(?: (?=[0-9]{2}:)[^\s,\]}#]+)?/y;
+                scalar.lastIndex = at;
+                const match = scalar.exec(text);
+                if (!match) fail();
+                at = scalar.lastIndex;
+                return match[0];
+              };
+              const keyValue = (target) => {
+                const keys = key();
+                if (text[at] !== "=") fail();
+                at++;
+                blank();
+                assign(target, keys, value());
+              };
+              let current = root;
+              for (;;) {
+                space();
+                if (at >= text.length) return root;
+                if (text[at] === "[") {
+                  const many = text[at + 1] === "[";
+                  at += many ? 2 : 1;
+                  const keys = key();
+                  if (!text.startsWith(many ? "]]" : "]", at)) fail();
+                  at += many ? 2 : 1;
+                  const last = keys.pop();
+                  let parent = root;
+                  for (const name of keys) parent = table(parent, name);
+                  if (many) {
+                    if (!Object.hasOwn(parent, last)) parent[last] = [];
+                    if (!Array.isArray(parent[last])) fail();
+                    current = Object.create(null);
+                    parent[last].push(current);
+                  } else current = table(parent, last);
+                } else keyValue(current);
+                blank();
+                if (text[at] === "#") while (at < text.length && text[at] !== "\n") at++;
+                if (at < text.length && text[at] !== "\n" && text[at] !== "\r") fail();
               }
-              return found.join("\n");
             };
+            const valueAt = (tree, keys) =>
+              keys.reduce((value, step) => (value !== null && typeof value === "object" && Object.hasOwn(value, step) ? value[step] : undefined), tree);
+            const parse = (text) => {
+              try {
+                return text === null ? null : toml(text);
+              } catch {
+                return undefined;
+              }
+            };
+            // The parsed values `pick` reads, so a spacing or quoting change
+            // passes and a changed value fails. Unreadable TOML compares whole.
+            const tomlPart = (pick) => (text) => {
+              const tree = parse(text);
+              return tree ? JSON.stringify(pick(tree) ?? null) : text;
+            };
+            // The version a release-please regex updater rewrites: its first match.
+            const firstVersion = (pattern) => (text) => JSON.stringify(text.match(pattern)?.[1] ?? null);
             const markers = (text) => {
               const found = [];
               let block = false;
@@ -190,9 +357,44 @@ jobs:
               /^\$(\.[A-Za-z_$][\w$-]*)+$/.test(expression ?? "") ? json(expression.split(".").slice(1)) : whole;
 
             const owned = [];
-            const own = (file, part, what, why) => owned.push({ file, part, what, why });
+            const own = (file, part, what, why) => {
+              const rule = { file, part, what, why };
+              owned.push(rule);
+              return rule;
+            };
 
             own(path.normalize(MANIFEST_FILE), whole, "the manifest", "release-please records every released version there");
+
+            // What each strategy of release-please v17.6.0 (the one the pinned
+            // release-please-action bundles) writes besides the changelog.
+            // Names and members are read off the base branch, as release-please
+            // reads them off its target branch.
+            const SEMVER = "([0-9]+\\.[0-9]+\\.[0-9]+(?:-\\w+)?)";
+            const QUOTE = "[\"\\x27]";
+            const DEPENDENCY_KINDS = ["dependencies", "dev-dependencies", "build-dependencies"];
+            // A crate manifest: its own [package] version, and the version of a
+            // path dependency on a crate this release bumps, wherever it sits.
+            const cargoManifest = (names) =>
+              tomlPart((tree) => {
+                const dependencies = (scope, prefix) =>
+                  DEPENDENCY_KINDS.flatMap((kind) =>
+                    names
+                      .filter((name) => typeof valueAt(scope, [kind, name]) === "object")
+                      .map((name) => [...prefix, kind, name, valueAt(scope, [kind, name, "version"]) ?? null]),
+                  );
+                const targets = valueAt(tree, ["target"]);
+                return [
+                  valueAt(tree, ["package", "version"]) ?? null,
+                  ...dependencies(tree, []),
+                  ...(targets && typeof targets === "object" ? Object.keys(targets).flatMap((target) => dependencies(targets[target], ["target", target])) : []),
+                ];
+              });
+            // Cargo.lock: only the entries of the crates this release bumps.
+            const cargoLock = (names) =>
+              tomlPart((tree) => {
+                const entries = valueAt(tree, ["package"]);
+                return (Array.isArray(entries) ? entries : []).filter((entry) => names.includes(valueAt(entry, ["name"]))).map((entry) => [valueAt(entry, ["name"]), valueAt(entry, ["version"]) ?? null]);
+              });
 
             const defaults = { ...config };
             delete defaults.packages;
@@ -200,16 +402,68 @@ jobs:
               const options = { ...defaults, ...settings };
               const type = options["release-type"] ?? "node";
               const label = `package "${pkg}" (release-type ${type})`;
+              const skipChangelog = options["skip-changelog"] === true;
 
-              if (options["skip-changelog"] !== true)
+              if (!skipChangelog)
                 own(resolve(pkg, options["changelog-path"] ?? "CHANGELOG.md"), whole, "the changelog", `release-please writes the changelog of ${label} on every release`);
 
               const version = (file, part, what) => own(resolve(pkg, file), part, what, `release-please writes the version of ${label} on every release`);
+              // The machine-readable changelog sits at the repo root, whatever the package.
+              const changelogJson = () =>
+                !skipChangelog && own("changelog.json", whole, "the machine-readable changelog", `release-please writes the changelog of ${label} on every release`);
               if (type === "node") {
                 version("package.json", json(["version"]), "the \"version\" field");
-                version("package-lock.json", json(["version"], ["packages", "", "version"]), "the \"version\" field");
+                for (const lock of ["package-lock.json", "npm-shrinkwrap.json"]) version(lock, json(["version"], ["packages", "", "version"]), "the \"version\" field");
+                let name = options["package-name"];
+                try {
+                  name ??= JSON.parse(show(BASE, resolve(pkg, "package.json")) ?? "{}").name;
+                } catch {}
+                if (typeof name === "string" && name) version("samples/package.json", json(["dependencies", name]), `the "${name}" dependency`);
+                changelogJson();
               } else if (type === "rust") {
-                version("Cargo.toml", tomlKey(["package", "workspace.package"], "version"), "the [package] version");
+                const manifest = parse(show(BASE, resolve(pkg, "Cargo.toml")));
+                if (manifest === undefined) {
+                  version("Cargo.toml", whole, "the manifest, which this check cannot parse");
+                  version("Cargo.lock", whole, "the lockfile, whose crates this check cannot name");
+                } else {
+                  const names = [];
+                  const manifests = ["Cargo.toml"];
+                  const members = valueAt(manifest, ["workspace", "members"]);
+                  if (Array.isArray(members)) {
+                    for (const member of members) {
+                      if (typeof member !== "string") continue;
+                      const file = `${member}/Cargo.toml`;
+                      const parsed = parse(show(BASE, resolve(pkg, file)));
+                      if (parsed === null) continue;
+                      if (parsed === undefined) version(file, whole, "the manifest, which this check cannot parse");
+                      else manifests.push(file);
+                      const name = valueAt(parsed, ["package", "name"]);
+                      if (typeof name === "string") names.push(name);
+                    }
+                  }
+                  const name = valueAt(manifest, ["package", "name"]);
+                  if (typeof name === "string") names.push(name);
+                  for (const file of manifests) version(file, cargoManifest(names), "the crate version");
+                  version("Cargo.lock", cargoLock(names), "the entry of a crate this release bumps");
+                }
+              } else if (type === "python") {
+                version("pyproject.toml", tomlPart((tree) => [valueAt(tree, ["project", "version"]) ?? null, valueAt(tree, ["tool", "poetry", "version"]) ?? null]), "the project version");
+                version("setup.cfg", firstVersion(new RegExp(`version ?= ?${SEMVER}`)), "the version");
+                version("setup.py", firstVersion(new RegExp(`version ?= ?${QUOTE}${SEMVER}${QUOTE}`)), "the version");
+                const python = firstVersion(new RegExp(`__version__ ?= ?${QUOTE}${SEMVER}${QUOTE}`));
+                const pyproject = parse(show(BASE, resolve(pkg, "pyproject.toml")));
+                const project = valueAt(pyproject, ["project"]) ?? valueAt(pyproject, ["tool", "poetry"]);
+                const name = project ? valueAt(project, ["name"]) : options.component || options["package-name"];
+                if (typeof name === "string" && name)
+                  for (const module of new Set([name, name.replace(/-/g, "_")]))
+                    for (const file of [`${module}/__init__.py`, `src/${module}/__init__.py`]) version(file, python, "__version__");
+                // Every version.py in the package, as release-please searches for it.
+                const directory = resolve(pkg, ".");
+                version("version.py", python, "__version__").test = (file) =>
+                  path.basename(file) === "version.py" && (directory === "." || file.startsWith(`${directory}/`));
+                changelogJson();
+              } else if (type === "go") {
+                if (options["version-file"]) version(options["version-file"], firstVersion(new RegExp(`const Version = "${SEMVER}"`)), "the const Version");
               } else if (type === "php") {
                 version("composer.json", json(["version"]), "the \"version\" field");
                 version("VERSION", whole, "the version file");
@@ -243,7 +497,7 @@ jobs:
             const changes = [];
             for (let at = 0; at + 1 < fields.length; at += 2) changes.push({ status: fields[at][0], file: fields[at + 1] });
 
-            const matches = (rule, file) => (rule.glob ? path.matchesGlob(file, rule.file) : file === rule.file);
+            const matches = (rule, file) => (rule.test ? rule.test(file) : rule.glob ? path.matchesGlob(file, rule.file) : file === rule.file);
             const findings = new Map();
             for (const { status, file } of changes) {
               if (status === "A") continue;
@@ -283,12 +537,14 @@ jobs:
   # check is `<caller-job> / Gate`, whatever this body's other job is called.
   # A pull request outside the integration branch skips `check`, and `skipped`
   # passes — there is nothing to guard there, and the gate still answers.
-  # `!cancelled()` rather than `always()`: a run superseded by the label's new
-  # run is cancelled with its gate instead of reporting a red one.
+  # `always()`, as AGENTS.md states the contract: the gate answers whatever
+  # `check` did, so a failed or cancelled `check` reports a red Gate rather
+  # than a cancelled one. A run superseded by the label's new run therefore
+  # ends red too; the new run reports under the same name and decides.
   gate:
     name: Gate
     needs: [check]
-    if: ${{ !cancelled() }}
+    if: ${{ always() }}
     runs-on: ${{ inputs.runner }}
     permissions: {}
     steps:

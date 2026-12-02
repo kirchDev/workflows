@@ -236,7 +236,7 @@ jobs:
 >       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 > ```
 
-**What release-please writes on `main` stays off `dev`.** A `dev`-side edit to the version or the top of the changelog conflicts in a later promotion PR, far from the change that caused it. `_release-owned-files.yml` fails a pull request into `dev` that modifies or deletes such a file; adding a missing one passes, so onboarding release-please on `dev` still works. The file list is derived from the base branch's `release-please-config.json` and manifest — the manifest, each package's changelog, the version its `release-type` owns (only the `"version"` field of `package.json`, only `[package] version` of `Cargo.toml`) and every `extra-files` entry. A repo without a config passes.
+**What release-please writes on `main` stays off `dev`.** A `dev`-side edit to the version or the top of the changelog conflicts in a later promotion PR, far from the change that caused it. `_release-owned-files.yml` fails a pull request into `dev` that modifies or deletes such a file; adding a missing one passes, so onboarding release-please on `dev` still works. The file list is derived from the base branch's `release-please-config.json` and manifest — the manifest, each package's changelog, the version files its `release-type` writes (for `node`, `rust`, `python`, `go`, `php` and `simple`, compared as parsed values and only the version where the file holds more, so a dependency update passes) and every `extra-files` entry. A repo without a config passes.
 
 ```yaml
 on:

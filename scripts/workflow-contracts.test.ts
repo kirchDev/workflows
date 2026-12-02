@@ -1594,6 +1594,261 @@ test('the owned files are derived from the release-please config and manifest', 
   }
 });
 
+// One package per strategy whose version files go beyond a manifest field.
+// Every file carries a dependency beside the version, so a fixture can bump
+// either one: release-please writes only the version.
+const STRATEGY_CONFIG = JSON.stringify({
+  packages: {
+    'go/g': { 'release-type': 'go', 'version-file': 'version.go' },
+    'node/n': { 'release-type': 'node' },
+    'py/p': { 'release-type': 'python' },
+    'rust/w': { 'release-type': 'rust' },
+    'rust/s': { 'release-type': 'rust' }
+  }
+});
+
+const CARGO_LOCK = (own: Record<string, string>, serde: string) =>
+  [
+    'version = 3',
+    ...Object.entries(own).map(
+      ([name, version]) =>
+        `[[package]]\nname = "${name}"\nversion = "${version}"\ndependencies = [\n "serde",\n]`
+    ),
+    `[[package]]\nname = "serde"\nversion = "${serde}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "0123"`
+  ].join('\n\n') + '\n';
+
+const NODE_LOCK = (own: string, dep: string) =>
+  JSON.stringify({
+    name: 'n',
+    version: own,
+    lockfileVersion: 3,
+    packages: {
+      '': { name: 'n', version: own },
+      'node_modules/left-pad': { version: dep }
+    }
+  }) + '\n';
+
+const STRATEGY_BASE: Tree = {
+  'release-please-config.json': STRATEGY_CONFIG,
+  '.release-please-manifest.json': '{}\n',
+  'go/g/version.go':
+    'package g\n\nconst Version = "1.0.0"\n\nconst Dependency = "1.0.0"\n',
+  'node/n/package.json': '{"name": "n", "version": "1.0.0"}\n',
+  'node/n/npm-shrinkwrap.json': NODE_LOCK('1.0.0', '1.0.0'),
+  'node/n/samples/package.json':
+    '{"dependencies": {"n": "^1.0.0", "left-pad": "1.0.0"}}\n',
+  'py/p/pyproject.toml':
+    '[project]\nname = "my-pkg"\nversion = "1.0.0"\ndependencies = [\n  "requests>=2.0",\n]\n',
+  'py/p/setup.cfg':
+    '[metadata]\nname = my-pkg\nversion = 1.0.0\n\n[options]\ninstall_requires = requests>=2.0\n',
+  'py/p/setup.py':
+    'setup(name="my-pkg", version="1.0.0", install_requires=["requests>=2.0"])\n',
+  'py/p/src/my_pkg/__init__.py': '__version__ = "1.0.0"\nrequires = "2.0"\n',
+  'py/p/lib/version.py': "__version__ = '1.0.0'\nrequires = '2.0'\n",
+  'rust/w/Cargo.toml':
+    '[workspace]\nmembers = ["a", "b"]\n\n[workspace.dependencies]\nserde = "1.0.0"\n',
+  'rust/w/a/Cargo.toml':
+    '[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nb = { path = "../b", version = "1.0.0" }\nserde = "1.0.0"\n',
+  'rust/w/b/Cargo.toml':
+    '[package]\nname = "b"\nversion = "1.0.0"\n\n[target.\'cfg(unix)\'.dependencies]\nlibc = "0.2.0"\n',
+  'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.0.0', b: '1.0.0' }, '1.0.0'),
+  'rust/s/Cargo.toml':
+    '[package]\nname = "s"\n"version" = "1.0.0"\n\n[dependencies]\nserde = "1.0.0"\n',
+  'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.0.0' }, '1.0.0')
+};
+
+test('the version files each strategy writes are owned, and only their version', () => {
+  for (const [change, owned] of [
+    // go: the configured version-file's `const Version`
+    [
+      {
+        'go/g/version.go':
+          'package g\n\nconst Version = "1.1.0"\n\nconst Dependency = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'go/g/version.go':
+          'package g\n\nconst Version = "1.0.0"\n\nconst Dependency = "1.1.0"\n'
+      },
+      false
+    ],
+    // node: npm-shrinkwrap.json beside package-lock.json, and the samples
+    [{ 'node/n/npm-shrinkwrap.json': NODE_LOCK('1.1.0', '1.0.0') }, true],
+    [{ 'node/n/npm-shrinkwrap.json': NODE_LOCK('1.0.0', '1.1.0') }, false],
+    [
+      {
+        'node/n/samples/package.json':
+          '{"dependencies": {"n": "^1.1.0", "left-pad": "1.0.0"}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'node/n/samples/package.json':
+          '{"dependencies": {"n": "^1.0.0", "left-pad": "1.1.0"}}\n'
+      },
+      false
+    ],
+    // python: pyproject, setup.cfg, setup.py, the package's __init__ and any version.py
+    [
+      {
+        'py/p/pyproject.toml':
+          '[project]\nname = "my-pkg"\nversion = "1.1.0"\ndependencies = [\n  "requests>=2.0",\n]\n'
+      },
+      true
+    ],
+    [
+      {
+        'py/p/pyproject.toml':
+          '[project]\nname = "my-pkg"\nversion = "1.0.0"\ndependencies = [\n  "requests>=2.1",\n]\n'
+      },
+      false
+    ],
+    [
+      {
+        'py/p/setup.cfg':
+          '[metadata]\nname = my-pkg\nversion = 1.1.0\n\n[options]\ninstall_requires = requests>=2.0\n'
+      },
+      true
+    ],
+    [
+      {
+        'py/p/setup.cfg':
+          '[metadata]\nname = my-pkg\nversion = 1.0.0\n\n[options]\ninstall_requires = requests>=2.1\n'
+      },
+      false
+    ],
+    [
+      {
+        'py/p/setup.py':
+          'setup(name="my-pkg", version="1.1.0", install_requires=["requests>=2.0"])\n'
+      },
+      true
+    ],
+    [
+      {
+        'py/p/setup.py':
+          'setup(name="my-pkg", version="1.0.0", install_requires=["requests>=2.1"])\n'
+      },
+      false
+    ],
+    [
+      {
+        'py/p/src/my_pkg/__init__.py':
+          '__version__ = "1.1.0"\nrequires = "2.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'py/p/src/my_pkg/__init__.py':
+          '__version__ = "1.0.0"\nrequires = "2.1"\n'
+      },
+      false
+    ],
+    [
+      { 'py/p/lib/version.py': "__version__ = '1.1.0'\nrequires = '2.0'\n" },
+      true
+    ],
+    [
+      { 'py/p/lib/version.py': "__version__ = '1.0.0'\nrequires = '2.1'\n" },
+      false
+    ],
+    // rust workspace: every member manifest, the path dependency on a member,
+    // and the members' own entries in Cargo.lock
+    [
+      {
+        'rust/w/a/Cargo.toml':
+          '[package]\nname = "a"\nversion = "1.1.0"\n\n[dependencies]\nb = { path = "../b", version = "1.0.0" }\nserde = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'rust/w/a/Cargo.toml':
+          '[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nb = { path = "../b", version = "1.1.0" }\nserde = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'rust/w/a/Cargo.toml':
+          '[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nb = { path = "../b", version = "1.0.0" }\nserde = "1.1.0"\n'
+      },
+      false
+    ],
+    [
+      {
+        'rust/w/b/Cargo.toml':
+          '[package]\nname = "b"\nversion = "1.1.0"\n\n[target.\'cfg(unix)\'.dependencies]\nlibc = "0.2.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'rust/w/b/Cargo.toml':
+          '[package]\nname = "b"\nversion = "1.0.0"\n\n[target.\'cfg(unix)\'.dependencies]\nlibc = "0.2.1"\n'
+      },
+      false
+    ],
+    [
+      {
+        'rust/w/Cargo.toml':
+          '[workspace]\nmembers = ["a", "b"]\n\n[workspace.dependencies]\nserde = "1.1.0"\n'
+      },
+      false
+    ],
+    [
+      { 'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.1.0', b: '1.0.0' }, '1.0.0') },
+      true
+    ],
+    [
+      { 'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.0.0', b: '1.0.0' }, '1.1.0') },
+      false
+    ],
+    // rust single crate: its own Cargo.lock entry
+    [{ 'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.1.0' }, '1.0.0') }, true],
+    [{ 'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.0.0' }, '1.1.0') }, false]
+  ] as [Tree, boolean][]) {
+    const [path] = Object.keys(change);
+    const run = ownedFiles(STRATEGY_BASE, change);
+    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
+    if (owned)
+      assert.ok(
+        run.log.includes(`::error file=${path}::`),
+        `${path}: ${run.log}`
+      );
+    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
+  }
+});
+
+test('the Cargo version compares as the parsed TOML value, not as the line', () => {
+  const spaced = ownedFiles(RELEASE_BASE, {
+    'crates/x/Cargo.toml':
+      '[package]\nname = "x"\nversion   =   "1.0.0" # spacing only\n\n[dependencies]\nserde = "1.0.0"\n'
+  });
+  assert.equal(spaced.status, 0, spaced.log);
+  assert.doesNotMatch(spaced.log, /::error/);
+
+  const quoted = ownedFiles(STRATEGY_BASE, {
+    'rust/s/Cargo.toml':
+      '[package]\nname = "s"\n"version" = "1.1.0"\n\n[dependencies]\nserde = "1.0.0"\n'
+  });
+  assert.equal(quoted.status, 1, quoted.log);
+  assert.ok(
+    quoted.log.includes('::error file=rust/s/Cargo.toml::'),
+    quoted.log
+  );
+
+  const dependency = ownedFiles(STRATEGY_BASE, {
+    'rust/s/Cargo.toml':
+      '[package]\nname = "s"\n"version" = "1.0.0"\n\n[dependencies]\nserde = "1.1.0"\n'
+  });
+  assert.equal(dependency.status, 0, dependency.log);
+});
+
 test('adding a missing owned file passes, deleting an existing one fails', () => {
   const { 'CHANGELOG.md': _, ...withoutChangelog } = RELEASE_BASE;
   const added = ownedFiles(withoutChangelog, {
@@ -1703,8 +1958,16 @@ test('owned files are checked only on pull requests into the integration branch,
   const gate = body.split('\n  gate:\n')[1]!;
   assert.match(gate, /^    name: Gate$/mu);
   assert.ok(gate.includes('needs: [check]'));
-  assert.ok(evaluate(condition('gate'), { 'cancelled()': false }));
-  assert.ok(!evaluate(condition('gate'), { 'cancelled()': true }));
+  // `always()`: the gate answers whatever its prerequisite did — a failed or
+  // cancelled `check` reports a red Gate, never a missing or cancelled one.
+  for (const cancelled of [false, true])
+    assert.ok(
+      evaluate(condition('gate'), {
+        'always()': true,
+        'cancelled()': cancelled
+      }),
+      `gate skipped with cancelled() ${cancelled}`
+    );
   const command = gate
     .split('        run: |\n')[1]!
     .split('\n')
