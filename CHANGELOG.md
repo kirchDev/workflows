@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.20.0](https://github.com/kirchDev/workflows/compare/v0.19.4...v0.20.0) (2026-12-02)
+
+
+### Features
+
+* **release-owned-files:** refuse dev edits to what release-please writes on main ([b12a839](https://github.com/kirchDev/workflows/commit/b12a839ed29d16a3c588d10abc43d5dfbb379fb9)), closes [#99](https://github.com/kirchDev/workflows/issues/99)
+
+
+### Bug Fixes
+
+* **ci-check:** keep a multiline gate part in one error annotation ([9998127](https://github.com/kirchDev/workflows/commit/99981276beba53913c2a6b7ceef664d6311bdecd)), closes [#95](https://github.com/kirchDev/workflows/issues/95)
+* **ci-check:** name every unsplit gate part and fall back only without a gate ([44d579e](https://github.com/kirchDev/workflows/commit/44d579edf26f0c24591ab1537928adcd7081736c)), closes [#95](https://github.com/kirchDev/workflows/issues/95)
+* **ci-check:** stop dropping a script part the resolver cannot split ([055fd80](https://github.com/kirchDev/workflows/commit/055fd80663f7aa893dbce12789479adff0c6603f)), closes [#95](https://github.com/kirchDev/workflows/issues/95)
+* **release-owned-files:** cover every strategy, skip a cancelled Gate, name the label command ([9c437f7](https://github.com/kirchDev/workflows/commit/9c437f75f291eab55dfd2bc605c991c08ae7ff7a)), closes [#99](https://github.com/kirchDev/workflows/issues/99)
+* **release-owned-files:** own every version file the strategy writes, compared by value ([099b5b6](https://github.com/kirchDev/workflows/commit/099b5b679689dedbf8c0c17ceccee81d8658e4d4)), closes [#99](https://github.com/kirchDev/workflows/issues/99)
+
 ## [0.19.4](https://github.com/kirchDev/workflows/compare/v0.19.3...v0.19.4) (2026-12-02)
 
 
