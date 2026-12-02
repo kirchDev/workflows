@@ -487,6 +487,25 @@ test('a gate script that cannot be split completely fails, naming every part', (
   assert.equal(unsplit.length, 2, none.stdout);
 });
 
+test('a multiline gate part arrives whole in a single annotation', () => {
+  // A workflow command ends at the first line break, so an unencoded newline
+  // would cut the command the caller has to move out of the annotation.
+  const multiline = resolveChecks({
+    check: 'pnpm lint && # type checking\ntsc --noEmit'
+  });
+  assert.equal(multiline.status, 1, multiline.stdout + multiline.stderr);
+  assert.equal(multiline.output, '');
+  const lines = multiline.stdout.split('\n').filter(Boolean);
+  assert.equal(lines.length, 1, multiline.stdout);
+  assert.ok(lines[0]!.startsWith('::error::'), multiline.stdout);
+  assert.ok(
+    lines[0]!.includes(
+      "'# type checking%0Atsc --noEmit'. Move it into a named script."
+    ),
+    multiline.stdout
+  );
+});
+
 test('only an absent gate script falls back; an empty one fails', () => {
   // Absent: the fallback tasks that exist run.
   const absent = resolveChecks({ lint: 'oxlint .' });

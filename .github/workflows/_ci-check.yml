@@ -248,8 +248,12 @@ jobs:
             const fs = require("fs");
             const scripts = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts ?? {};
             const name = process.env.GATE_SCRIPT;
+            // Encoded like escapeData in the Actions toolkit, `%` first: a
+            // workflow command ends at the first line break, so a multiline
+            // script part would lose its command from the annotation.
             const fail = (message) => {
-              console.log(`::error::${message.replaceAll("%", "%25")}`);
+              const data = message.replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+              console.log(`::error::${data}`);
             };
 
             // Split a script on `&&` into the bare `pnpm <task>` calls it
