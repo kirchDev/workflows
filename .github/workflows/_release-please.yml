@@ -214,32 +214,55 @@ jobs:
       # and that is the whole reason this step exists. Under the estate's
       # branching model `dev` is itself a pull request's head branch — the
       # promotion PR's — so switching that toggle on would delete the
-      # integration branch the moment a promotion lands. Deleting only the
-      # `release-please--*` branches, and only after a release, is the narrow
-      # version of the same cleanup.
+      # integration branch the moment a promotion lands. Deleting only the head
+      # branch of the release PR this run released, and only after a release,
+      # is the narrow version of the same cleanup.
       #
-      # Written to be harmless when there is nothing to do: the branches it
-      # deletes are already merged, and a failed delete is tolerated rather
-      # than failing a release that has otherwise shipped.
-      - name: Delete merged release-please branches
-        if: steps.release.outputs.release_created == 'true'
+      # BY PR, NOT BY PREFIX. A repo with a second release line or a monorepo
+      # with separate release PRs keeps several `release-please--*` branches
+      # open at once; deleting every one of them after the first release
+      # closed the others' PRs with it. release-please names the PR it
+      # released as `prNumber` (`<path>--prNumber` for a component), and only
+      # that PR's branch goes — after checking it is merged, lives in this
+      # repo and carries release-please's prefix, so a wrong number can never
+      # reach `dev` or any other branch.
+      #
+      # Written to be harmless when there is nothing to do, and a failed
+      # lookup or delete is tolerated rather than failing a release that has
+      # otherwise shipped.
+      - name: Delete the released PR's branch
+        if: steps.release.outputs.releases_created == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
+          OUTPUTS: ${{ toJSON(steps.release.outputs) }}
         run: |
           set -euo pipefail
-          branches=$(gh api "repos/$GH_REPO/branches" --paginate --jq '.[].name' \
-            | grep '^release-please--' || true)
+          prs=$(jq -r 'to_entries[]
+            | select(.key == "prNumber" or (.key | endswith("--prNumber")))
+            | .value | tostring | select(test("^[0-9]+$"))' <<< "$OUTPUTS" | sort -un)
 
-          if [ -z "$branches" ]; then
-            echo "No release-please branches to clean up."
+          if [ -z "$prs" ]; then
+            echo "::warning::release-please named no released PR — no branch deleted."
             exit 0
           fi
 
-          for branch in $branches; do
+          for pr in $prs; do
+            if ! pull=$(gh api "repos/$GH_REPO/pulls/$pr" 2> /dev/null); then
+              echo "::warning::Could not read PR #$pr — leaving its branch."
+              continue
+            fi
+            branch=$(jq -r --arg repo "$GH_REPO" 'select(.merged_at != null
+              and .head.repo.full_name == $repo
+              and (.head.ref | startswith("release-please--")))
+              | .head.ref' <<< "$pull")
+            if [ -z "$branch" ]; then
+              echo "::warning::PR #$pr is not a merged release-please PR of this repository — leaving its branch."
+              continue
+            fi
             if gh api -X DELETE "repos/$GH_REPO/git/refs/heads/$branch" > /dev/null 2>&1; then
-              echo "::notice::Deleted $branch."
+              echo "::notice::Deleted $branch (PR #$pr)."
             else
-              echo "::warning::Could not delete $branch — leaving it."
+              echo "::warning::Could not delete $branch (PR #$pr) — leaving it."
             fi
           done

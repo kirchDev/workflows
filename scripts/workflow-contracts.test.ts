@@ -1165,3 +1165,136 @@ test('the landing waits for every expected check from the PR itself and never la
     /not a ready PR into dev/
   );
 });
+
+test("a release deletes only the released PR's own branch, never by prefix", () => {
+  const fake = [
+    '#!/usr/bin/env bash',
+    'set -euo pipefail',
+    'call="$*"',
+    'echo "$call" >> "$FAKE/calls"',
+    'case "$call" in',
+    '"api -X DELETE repos/o/r/git/refs/heads/"*)',
+    '  [ ! -e "$FAKE/delete.fail" ] || exit 1',
+    '  echo "${call##*/heads/}" >> "$FAKE/deleted" ;;',
+    '"api repos/o/r/pulls/"*)',
+    '  file="$FAKE/pull-${call##*/pulls/}.json"',
+    '  [ -e "$file" ] || { echo "HTTP 404: Not Found" >&2; exit 1; }',
+    '  cat "$file" ;;',
+    '*) echo "unexpected gh call: $*" >&2; exit 2 ;;',
+    'esac',
+    ''
+  ].join('\n');
+  const released = (
+    ref: string,
+    { merged = true, repo = 'o/r' }: { merged?: boolean; repo?: string } = {}
+  ) => ({
+    merged_at: merged ? '2026-12-01T00:00:00Z' : null,
+    head: { ref, repo: { full_name: repo } }
+  });
+  const step = (
+    outputs: Record<string, string>,
+    pulls: Record<string, unknown> = {},
+    failDelete = false
+  ) => {
+    const root = mkdtempSync(join(tmpdir(), 'workflow-release-'));
+    writeFileSync(join(root, 'gh'), fake, { mode: 0o755 });
+    writeFileSync(join(root, 'calls'), '');
+    writeFileSync(join(root, 'deleted'), '');
+    if (failDelete) writeFileSync(join(root, 'delete.fail'), '');
+    for (const [number, body] of Object.entries(pulls))
+      writeFileSync(join(root, `pull-${number}.json`), JSON.stringify(body));
+    try {
+      const run = spawnSync(
+        'bash',
+        [
+          '-c',
+          script("Delete the released PR's branch", '_release-please.yml')
+        ],
+        {
+          env: {
+            ...process.env,
+            PATH: `${root}:${process.env.PATH}`,
+            FAKE: root,
+            GH_REPO: 'o/r',
+            OUTPUTS: JSON.stringify(outputs)
+          },
+          encoding: 'utf8'
+        }
+      );
+      return {
+        status: run.status,
+        log: run.stdout + run.stderr,
+        deleted: readFileSync(join(root, 'deleted'), 'utf8')
+          .trim()
+          .split('\n')
+          .filter(Boolean),
+        calls: readFileSync(join(root, 'calls'), 'utf8')
+      };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+
+  // A second open release line keeps its branch: only the released PR is read.
+  const root = step(
+    { releases_created: 'true', release_created: 'true', prNumber: '12' },
+    {
+      12: released('release-please--branches--main'),
+      13: released('release-please--branches--1.x', { merged: false })
+    }
+  );
+  assert.equal(root.status, 0, root.log);
+  assert.deepEqual(root.deleted, ['release-please--branches--main']);
+  assert.doesNotMatch(root.calls, /repos\/o\/r\/branches|pulls\/13/);
+
+  // Components name their PR under their path; one shared PR is read once.
+  const components = step(
+    {
+      releases_created: 'true',
+      'packages/a--prNumber': '20',
+      'packages/b--prNumber': '20',
+      'packages/c--prNumber': '21'
+    },
+    {
+      20: released('release-please--branches--main--components--a'),
+      21: released('release-please--branches--main--components--c')
+    }
+  );
+  assert.equal(components.status, 0, components.log);
+  assert.deepEqual(components.deleted, [
+    'release-please--branches--main--components--a',
+    'release-please--branches--main--components--c'
+  ]);
+  assert.equal(components.calls.match(/pulls\/20/g)?.length, 1);
+
+  // No released PR, or one that is not provably ours, deletes nothing.
+  for (const [outputs, pulls] of [
+    [{ releases_created: 'true' }, {}],
+    [{ releases_created: 'true', prNumber: '7; rm -rf' }, {}],
+    [{ releases_created: 'true', prNumber: '30' }, {}],
+    [
+      { releases_created: 'true', prNumber: '31' },
+      { 31: released('release-please--branches--main', { merged: false }) }
+    ],
+    [
+      { releases_created: 'true', prNumber: '32' },
+      { 32: released('release-please--branches--main', { repo: 'fork/r' }) }
+    ],
+    [{ releases_created: 'true', prNumber: '33' }, { 33: released('dev') }]
+  ] as [Record<string, string>, Record<string, unknown>][]) {
+    const none = step(outputs, pulls);
+    assert.equal(none.status, 0, none.log);
+    assert.deepEqual(none.deleted, []);
+    assert.doesNotMatch(none.calls, /DELETE/);
+    assert.match(none.log, /::warning::/);
+  }
+
+  // A failed delete warns and leaves the shipped release green.
+  const failed = step(
+    { releases_created: 'true', prNumber: '40' },
+    { 40: released('release-please--branches--main') },
+    true
+  );
+  assert.equal(failed.status, 0, failed.log);
+  assert.match(failed.log, /::warning::Could not delete/);
+});
