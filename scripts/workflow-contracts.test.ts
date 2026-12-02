@@ -1622,7 +1622,8 @@ const STRATEGY_CONFIG = JSON.stringify({
     'node/n': { 'release-type': 'node' },
     'py/p': { 'release-type': 'python' },
     'rust/w': { 'release-type': 'rust' },
-    'rust/s': { 'release-type': 'rust' }
+    'rust/s': { 'release-type': 'rust' },
+    'rust/r': { 'release-type': 'rust' }
   }
 });
 
@@ -1646,6 +1647,11 @@ const NODE_LOCK = (own: string, dep: string) =>
       'node_modules/left-pad': { version: dep }
     }
   }) + '\n';
+
+const RUST_REGISTRY_A = (registry: string, table: string, byPath: string) =>
+  `[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nb = "${registry}"\n\n` +
+  `[dev-dependencies]\nb = { version = "${table}" }\n\n` +
+  `[target.'cfg(unix)'.dependencies]\nb = { path = "../b", version = "${byPath}" }\n`;
 
 const STRATEGY_BASE: Tree = {
   'release-please-config.json': STRATEGY_CONFIG,
@@ -1673,7 +1679,12 @@ const STRATEGY_BASE: Tree = {
   'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.0.0', b: '1.0.0' }, '1.0.0'),
   'rust/s/Cargo.toml':
     '[package]\nname = "s"\n"version" = "1.0.0"\n\n[dependencies]\nserde = "1.0.0"\n',
-  'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.0.0' }, '1.0.0')
+  'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.0.0' }, '1.0.0'),
+  // a workspace whose crate `a` depends on `b` from the registry and, for one
+  // target only, by path: the Cargo updater rewrites only the path dependency
+  'rust/r/Cargo.toml': '[workspace]\nmembers = ["a", "b"]\n',
+  'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.0.0', '1.0.0', '1.0.0'),
+  'rust/r/b/Cargo.toml': '[package]\nname = "b"\nversion = "1.0.0"\n'
 };
 
 test('the version files each strategy writes are owned, and only their version', () => {
@@ -1829,7 +1840,21 @@ test('the version files each strategy writes are owned, and only their version',
     ],
     // rust single crate: its own Cargo.lock entry
     [{ 'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.1.0' }, '1.0.0') }, true],
-    [{ 'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.0.0' }, '1.1.0') }, false]
+    [{ 'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.0.0' }, '1.1.0') }, false],
+    // rust: a dependency on a workspace crate is release-please's only with a
+    // `path`; from the registry it is an ordinary dependency update
+    [
+      { 'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.1.0', '1.0.0', '1.0.0') },
+      false
+    ],
+    [
+      { 'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.0.0', '1.1.0', '1.0.0') },
+      false
+    ],
+    [
+      { 'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.0.0', '1.0.0', '1.1.0') },
+      true
+    ]
   ] as [Tree, boolean][]) {
     const [path] = Object.keys(change);
     const run = ownedFiles(STRATEGY_BASE, change);
@@ -1866,6 +1891,410 @@ test('the Cargo version compares as the parsed TOML value, not as the line', () 
       '[package]\nname = "s"\n"version" = "1.0.0"\n\n[dependencies]\nserde = "1.1.0"\n'
   });
   assert.equal(dependency.status, 0, dependency.log);
+});
+
+// One package for each remaining strategy of release-please 17.6.0. As above,
+// every file carries something beside the version, so a fixture can change
+// either: release-please writes only the version.
+const OTHER_CONFIG = JSON.stringify({
+  packages: {
+    'helm/c': { 'release-type': 'helm' },
+    'ruby/d': {
+      'release-type': 'ruby',
+      component: 'demo',
+      'version-file': 'lib/demo/version.rb'
+    },
+    'ruby/y': { 'release-type': 'ruby-yoshi', component: 'google-cloud-y' },
+    'dart/d': { 'release-type': 'dart' },
+    'elixir/e': { 'release-type': 'elixir' },
+    'bazel/b': { 'release-type': 'bazel' },
+    'r/r': { 'release-type': 'r' },
+    'sfdx/s': { 'release-type': 'sfdx' },
+    'expo/x': { 'release-type': 'expo' },
+    'go/y': { 'release-type': 'go-yoshi' },
+    'ocaml/o': { 'release-type': 'ocaml' },
+    'tf/m': { 'release-type': 'terraform-module' },
+    'krm/k': { 'release-type': 'krm-blueprint' },
+    'java/m': { 'release-type': 'maven' },
+    'java/y': { 'release-type': 'java-yoshi' },
+    'java/j': { 'release-type': 'java', 'extra-files': ['src/V.java'] },
+    'dotnet/z': { 'release-type': 'dotnet-yoshi' },
+    'php/y': { 'release-type': 'php-yoshi' }
+  }
+});
+
+const HELM_CHART = (version: string, description: string, redis: string) =>
+  `apiVersion: v2\nname: c\ndescription: ${description}\nversion: ${version}\nappVersion: "1.0.0"\ndependencies:\n  - name: redis\n    version: ${redis}\n`;
+const GEMFILE_LOCK = (demo: string, rake: string) =>
+  `PATH\n  remote: .\n  specs:\n    demo (${demo})\n      rake (>= 13.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    rake (${rake})\n`;
+const MAVEN_POM = (parent: string, own: string, dependency: string) =>
+  `<?xml version="1.0"?>\n<project>\n  <!-- <version>0.0.0</version> -->\n  <parent>\n    <groupId>p</groupId>\n    <version>${parent}</version>\n  </parent>\n  <artifactId>m</artifactId>\n  <version>${own}</version>\n  <dependencies>\n    <dependency>\n      <artifactId>d</artifactId>\n      <version>${dependency}</version>\n    </dependency>\n  </dependencies>\n</project>\n`;
+const MAVEN_MODULE = (parent: string, dependency: string) =>
+  `<project>\n  <parent>\n    <artifactId>m</artifactId>\n    <version>${parent}</version>\n  </parent>\n  <artifactId>sub</artifactId>\n  <dependencies>\n    <dependency>\n      <artifactId>d</artifactId>\n      <version>${dependency}</version>\n    </dependency>\n  </dependencies>\n</project>\n`;
+const YOSHI_POM = (own: string, dependency: string) =>
+  `<project>\n  <version>${own}</version><!-- {x-version-update:y:current} -->\n  <dependencies>\n    <dependency>\n      <version>${dependency}</version>\n    </dependency>\n  </dependencies>\n</project>\n`;
+
+const OTHER_BASE: Tree = {
+  'release-please-config.json': OTHER_CONFIG,
+  '.release-please-manifest.json': '{}\n',
+  'helm/c/Chart.yaml': HELM_CHART('1.0.0', 'A chart', '1.0.0'),
+  'ruby/d/lib/demo/version.rb':
+    'module Demo\n  VERSION = "1.0.0"\n  NAME = "demo"\nend\n',
+  'ruby/d/Gemfile.lock': GEMFILE_LOCK('1.0.0', '13.0.0'),
+  'ruby/y/lib/google/cloud/y/version.rb':
+    'module Y\n  VERSION = "1.0.0"\nend\n',
+  'dart/d/pubspec.yaml':
+    'name: d\nversion: 1.0.0+1\ndependencies:\n  http: ^1.0.0\n',
+  'elixir/e/mix.exs':
+    'defmodule E.MixProject do\n  def project do\n    [app: :e, version: "1.0.0", deps: [{:jason, "~> 1.0"}]]\n  end\nend\n',
+  'bazel/b/MODULE.bazel':
+    'module(\n    name = "b",\n    version = "1.0.0",\n)\n\nbazel_dep(name = "rules_go", version = "0.40.0")\n',
+  'r/r/DESCRIPTION': 'Package: r\nVersion: 1.0.0\nImports: dplyr (>= 1.0.0)\n',
+  'r/r/NEWS.md': '# r 1.0.0\n',
+  'r/r/CHANGELOG.md': '# Not the configured changelog\n',
+  'sfdx/s/sfdx-project.json':
+    '{"packageDirectories": [{"path": "force-app", "default": true, "versionNumber": "1.0.0.NEXT"}], "sourceApiVersion": "58.0"}\n',
+  'expo/x/package.json': '{"name": "x", "version": "1.0.0"}\n',
+  'expo/x/app.json':
+    '{"expo": {"slug": "x", "version": "1.0.0", "ios": {"buildNumber": "1.0.0"}, "android": {"versionCode": 10010000}}}\n',
+  'go/y/internal/version.go':
+    'package internal\n\nconst Version = "1.0.0"\n\nconst Dependency = "1.0.0"\n',
+  'go/y/CHANGES.md': '# Changes\n',
+  'ocaml/o/o.opam':
+    'opam-version: "2.0"\nversion: "1.0.0"\ndepends: [ "dune" {>= "3.0"} ]\n',
+  'ocaml/o/dune-project': '(lang dune 3.0)\n(version 1.0.0)\n(name o)\n',
+  'ocaml/o/esy.json':
+    '{"name": "o", "version": "1.0.0", "dependencies": {"x": "1.0.0"}}\n',
+  'tf/m/README.md':
+    'module "m" {\n  source  = "x/m/google"\n  version = "~> 1.0"\n}\n',
+  'tf/m/modules/sub/versions.tf':
+    'terraform {\n  required_version = ">= 1.3"\n  provider_meta "google" {\n    module_name = "blueprints/terraform/m/v1.0.0"\n  }\n}\n',
+  'tf/m/metadata.yaml': 'spec:\n  info:\n    title: m\n    version: 1.0.0\n',
+  'krm/k/k.yaml':
+    'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: k\n  annotations:\n    cnrm.cloud.google.com/blueprint: cnrm/landing-zone/v1.0.0\n',
+  'java/m/pom.xml': MAVEN_POM('3.0.0', '1.0.0', '2.0.0'),
+  'java/m/sub/pom.xml': MAVEN_MODULE('1.0.0', '2.0.0'),
+  'java/y/versions.txt': '# Format:\ny:1.0.0:1.0.0\n',
+  'java/y/pom.xml': YOSHI_POM('1.0.0', '2.0.0'),
+  'java/j/src/V.java':
+    'String V = "1.0.0"; // x-release-please-released-version\nString N = "j";\n',
+  'apis/apis.json':
+    '{"apis": [{"id": "z", "version": "1.0.0"}, {"id": "other", "version": "2.0.0"}]}\n',
+  'dotnet/z/docs/history.md': '# History\n',
+  'php/y/VERSION': '1.0.0\n',
+  'php/y/composer.json':
+    '{"name": "y", "version": "1.0.0", "replace": {"y/a": "1.0.0"}, "require": {"php": ">=8.0"}}\n',
+  'php/y/A/VERSION': '1.0.0\n'
+};
+
+test("every other strategy's version files are owned, and only their version", () => {
+  for (const [change, owned] of [
+    // helm: Chart.yaml's top-level version, not its description or a dependency's
+    [{ 'helm/c/Chart.yaml': HELM_CHART('1.1.0', 'A chart', '1.0.0') }, true],
+    [{ 'helm/c/Chart.yaml': HELM_CHART('1.0.0', 'The chart', '1.0.0') }, false],
+    [{ 'helm/c/Chart.yaml': HELM_CHART('1.0.0', 'A chart', '1.1.0') }, false],
+    // ruby: the configured version-file, and the gem's own Gemfile.lock entry
+    [
+      {
+        'ruby/d/lib/demo/version.rb':
+          'module Demo\n  VERSION = "1.1.0"\n  NAME = "demo"\nend\n'
+      },
+      true
+    ],
+    [
+      {
+        'ruby/d/lib/demo/version.rb':
+          'module Demo\n  VERSION = "1.0.0"\n  NAME = "renamed"\nend\n'
+      },
+      false
+    ],
+    [{ 'ruby/d/Gemfile.lock': GEMFILE_LOCK('1.1.0', '13.0.0') }, true],
+    [{ 'ruby/d/Gemfile.lock': GEMFILE_LOCK('1.0.0', '13.1.0') }, false],
+    // ruby-yoshi: the version file derived from the component
+    [
+      {
+        'ruby/y/lib/google/cloud/y/version.rb':
+          'module Y\n  VERSION = "1.1.0"\nend\n'
+      },
+      true
+    ],
+    // dart: pubspec.yaml's version
+    [
+      {
+        'dart/d/pubspec.yaml':
+          'name: d\nversion: 1.1.0+1\ndependencies:\n  http: ^1.0.0\n'
+      },
+      true
+    ],
+    [
+      {
+        'dart/d/pubspec.yaml':
+          'name: d\nversion: 1.0.0+1\ndependencies:\n  http: ^1.1.0\n'
+      },
+      false
+    ],
+    // elixir: mix.exs's version
+    [
+      {
+        'elixir/e/mix.exs':
+          'defmodule E.MixProject do\n  def project do\n    [app: :e, version: "1.1.0", deps: [{:jason, "~> 1.0"}]]\n  end\nend\n'
+      },
+      true
+    ],
+    [
+      {
+        'elixir/e/mix.exs':
+          'defmodule E.MixProject do\n  def project do\n    [app: :e, version: "1.0.0", deps: [{:jason, "~> 1.1"}]]\n  end\nend\n'
+      },
+      false
+    ],
+    // bazel: the module's version in MODULE.bazel
+    [
+      {
+        'bazel/b/MODULE.bazel':
+          'module(\n    name = "b",\n    version = "1.1.0",\n)\n\nbazel_dep(name = "rules_go", version = "0.40.0")\n'
+      },
+      true
+    ],
+    [
+      {
+        'bazel/b/MODULE.bazel':
+          'module(\n    name = "b",\n    version = "1.0.0",\n)\n\nbazel_dep(name = "rules_go", version = "0.41.0")\n'
+      },
+      false
+    ],
+    // r: DESCRIPTION's Version, and NEWS.md as its changelog
+    [
+      {
+        'r/r/DESCRIPTION':
+          'Package: r\nVersion: 1.1.0\nImports: dplyr (>= 1.0.0)\n'
+      },
+      true
+    ],
+    [
+      {
+        'r/r/DESCRIPTION':
+          'Package: r\nVersion: 1.0.0\nImports: dplyr (>= 1.1.0)\n'
+      },
+      false
+    ],
+    [{ 'r/r/NEWS.md': '# r 1.1.0\n' }, true],
+    [{ 'r/r/CHANGELOG.md': '# Edited\n' }, false],
+    // sfdx: the default package directory's versionNumber
+    [
+      {
+        'sfdx/s/sfdx-project.json':
+          '{"packageDirectories": [{"path": "force-app", "default": true, "versionNumber": "1.1.0.NEXT"}], "sourceApiVersion": "58.0"}\n'
+      },
+      true
+    ],
+    [
+      {
+        'sfdx/s/sfdx-project.json':
+          '{"packageDirectories": [{"path": "force-app", "default": true, "versionNumber": "1.0.0.NEXT"}], "sourceApiVersion": "59.0"}\n'
+      },
+      false
+    ],
+    // expo: the node files, plus app.json's versions
+    [{ 'expo/x/package.json': '{"name": "x", "version": "1.1.0"}\n' }, true],
+    [
+      {
+        'expo/x/app.json':
+          '{"expo": {"slug": "x", "version": "1.0.0", "ios": {"buildNumber": "1.0.0"}, "android": {"versionCode": 10010100}}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'expo/x/app.json':
+          '{"expo": {"slug": "y", "version": "1.0.0", "ios": {"buildNumber": "1.0.0"}, "android": {"versionCode": 10010000}}}\n'
+      },
+      false
+    ],
+    // go-yoshi: internal/version.go, and CHANGES.md as its changelog
+    [
+      {
+        'go/y/internal/version.go':
+          'package internal\n\nconst Version = "1.1.0"\n\nconst Dependency = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'go/y/internal/version.go':
+          'package internal\n\nconst Version = "1.0.0"\n\nconst Dependency = "1.1.0"\n'
+      },
+      false
+    ],
+    [{ 'go/y/CHANGES.md': '# Edited\n' }, true],
+    // ocaml: every opam file, dune-project and every JSON file's version
+    [
+      {
+        'ocaml/o/o.opam':
+          'opam-version: "2.0"\nversion: "1.1.0"\ndepends: [ "dune" {>= "3.0"} ]\n'
+      },
+      true
+    ],
+    [
+      {
+        'ocaml/o/o.opam':
+          'opam-version: "2.0"\nversion: "1.0.0"\ndepends: [ "dune" {>= "3.1"} ]\n'
+      },
+      false
+    ],
+    [
+      {
+        'ocaml/o/dune-project': '(lang dune 3.0)\n(version 1.1.0)\n(name o)\n'
+      },
+      true
+    ],
+    [
+      {
+        'ocaml/o/dune-project': '(lang dune 3.1)\n(version 1.0.0)\n(name o)\n'
+      },
+      false
+    ],
+    [
+      {
+        'ocaml/o/esy.json':
+          '{"name": "o", "version": "1.1.0", "dependencies": {"x": "1.0.0"}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'ocaml/o/esy.json':
+          '{"name": "o", "version": "1.0.0", "dependencies": {"x": "1.1.0"}}\n'
+      },
+      false
+    ],
+    // terraform-module: README, every versions.tf and metadata.yaml
+    [
+      {
+        'tf/m/README.md':
+          'module "m" {\n  source  = "x/m/google"\n  version = "~> 1.1"\n}\n'
+      },
+      true
+    ],
+    [
+      {
+        'tf/m/README.md':
+          'module "m" {\n  source  = "x/m/google-renamed"\n  version = "~> 1.0"\n}\n'
+      },
+      false
+    ],
+    [
+      {
+        'tf/m/modules/sub/versions.tf':
+          'terraform {\n  required_version = ">= 1.3"\n  provider_meta "google" {\n    module_name = "blueprints/terraform/m/v1.1.0"\n  }\n}\n'
+      },
+      true
+    ],
+    [
+      {
+        'tf/m/modules/sub/versions.tf':
+          'terraform {\n  required_version = ">= 1.4"\n  provider_meta "google" {\n    module_name = "blueprints/terraform/m/v1.0.0"\n  }\n}\n'
+      },
+      false
+    ],
+    [
+      {
+        'tf/m/metadata.yaml':
+          'spec:\n  info:\n    title: m\n    version: 1.1.0\n'
+      },
+      true
+    ],
+    [
+      {
+        'tf/m/metadata.yaml':
+          'spec:\n  info:\n    title: n\n    version: 1.0.0\n'
+      },
+      false
+    ],
+    // krm-blueprint: the blueprint annotation in every attributed yaml file
+    [
+      {
+        'krm/k/k.yaml':
+          'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: k\n  annotations:\n    cnrm.cloud.google.com/blueprint: cnrm/landing-zone/v1.1.0\n'
+      },
+      true
+    ],
+    [
+      {
+        'krm/k/k.yaml':
+          'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: renamed\n  annotations:\n    cnrm.cloud.google.com/blueprint: cnrm/landing-zone/v1.0.0\n'
+      },
+      false
+    ],
+    // maven: each pom.xml's own version, or its parent's where it has none
+    [{ 'java/m/pom.xml': MAVEN_POM('3.0.0', '1.1.0', '2.0.0') }, true],
+    [{ 'java/m/pom.xml': MAVEN_POM('3.1.0', '1.0.0', '2.0.0') }, false],
+    [{ 'java/m/pom.xml': MAVEN_POM('3.0.0', '1.0.0', '2.1.0') }, false],
+    [{ 'java/m/sub/pom.xml': MAVEN_MODULE('1.1.0', '2.0.0') }, true],
+    [{ 'java/m/sub/pom.xml': MAVEN_MODULE('1.0.0', '2.1.0') }, false],
+    // java-yoshi: versions.txt and the x-version-update lines
+    [{ 'java/y/versions.txt': '# Format:\ny:1.1.0:1.1.0\n' }, true],
+    [{ 'java/y/pom.xml': YOSHI_POM('1.1.0', '2.0.0') }, true],
+    [{ 'java/y/pom.xml': YOSHI_POM('1.0.0', '2.1.0') }, false],
+    // java: the x-release-please-released lines of an extra file
+    [
+      {
+        'java/j/src/V.java':
+          'String V = "1.1.0"; // x-release-please-released-version\nString N = "j";\n'
+      },
+      true
+    ],
+    [
+      {
+        'java/j/src/V.java':
+          'String V = "1.0.0"; // x-release-please-released-version\nString N = "k";\n'
+      },
+      false
+    ],
+    // dotnet-yoshi: its own entry in the root apis/apis.json, and docs/history.md
+    [
+      {
+        'apis/apis.json':
+          '{"apis": [{"id": "z", "version": "1.1.0"}, {"id": "other", "version": "2.0.0"}]}\n'
+      },
+      true
+    ],
+    [
+      {
+        'apis/apis.json':
+          '{"apis": [{"id": "z", "version": "1.0.0"}, {"id": "other", "version": "2.1.0"}]}\n'
+      },
+      false
+    ],
+    [{ 'dotnet/z/docs/history.md': '# Edited\n' }, true],
+    // php-yoshi: every VERSION file and composer.json's version and replace
+    [{ 'php/y/VERSION': '1.1.0\n' }, true],
+    [{ 'php/y/A/VERSION': '1.1.0\n' }, true],
+    [
+      {
+        'php/y/composer.json':
+          '{"name": "y", "version": "1.0.0", "replace": {"y/a": "1.1.0"}, "require": {"php": ">=8.0"}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'php/y/composer.json':
+          '{"name": "y", "version": "1.0.0", "replace": {"y/a": "1.0.0"}, "require": {"php": ">=8.1"}}\n'
+      },
+      false
+    ]
+  ] as [Tree, boolean][]) {
+    const [path] = Object.keys(change);
+    const run = ownedFiles(OTHER_BASE, change);
+    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
+    if (owned)
+      assert.ok(
+        run.log.includes(`::error file=${path}::`),
+        `${path}: ${run.log}`
+      );
+    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
+  }
 });
 
 test('adding a missing owned file passes, deleting an existing one fails', () => {
@@ -1926,6 +2355,11 @@ test('the failure names the file and why release-please owns it; the label overr
   for (const line of [changelog, version]) {
     assert.match(line, /release-please/u);
     assert.match(line, /release-please: override/u);
+    // The body only reads labels, so the caller creates it — say how.
+    assert.ok(
+      line.includes("gh label create 'release-please: override'"),
+      line
+    );
   }
 
   const overridden = ownedFiles(RELEASE_BASE, change, [
@@ -1977,15 +2411,17 @@ test('owned files are checked only on pull requests into the integration branch,
   const gate = body.split('\n  gate:\n')[1]!;
   assert.match(gate, /^    name: Gate$/mu);
   assert.ok(gate.includes('needs: [check]'));
-  // `always()`: the gate answers whatever its prerequisite did — a failed or
-  // cancelled `check` reports a red Gate, never a missing or cancelled one.
+  // `!cancelled()`, as in every CI body: the gate answers a failed or skipped
+  // `check`, but is cancelled with a run concurrency supersedes, so that run
+  // leaves no red required check behind.
   for (const cancelled of [false, true])
-    assert.ok(
+    assert.equal(
       evaluate(condition('gate'), {
         'always()': true,
         'cancelled()': cancelled
       }),
-      `gate skipped with cancelled() ${cancelled}`
+      !cancelled,
+      `gate with cancelled() ${cancelled}`
     );
   const command = gate
     .split('        run: |\n')[1]!

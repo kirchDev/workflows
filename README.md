@@ -236,7 +236,7 @@ jobs:
 >       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 > ```
 
-**What release-please writes on `main` stays off `dev`.** A `dev`-side edit to the version or the top of the changelog conflicts in a later promotion PR, far from the change that caused it. `_release-owned-files.yml` fails a pull request into `dev` that modifies or deletes such a file; adding a missing one passes, so onboarding release-please on `dev` still works. The file list is derived from the base branch's `release-please-config.json` and manifest — the manifest, each package's changelog, the version files its `release-type` writes (for `node`, `rust`, `python`, `go`, `php` and `simple`, compared as parsed values and only the version where the file holds more, so a dependency update passes) and every `extra-files` entry. A repo without a config passes.
+**What release-please writes on `main` stays off `dev`.** A `dev`-side edit to the version or the top of the changelog conflicts in a later promotion PR, far from the change that caused it. `_release-owned-files.yml` fails a pull request into `dev` that modifies or deletes such a file; adding a missing one passes, so onboarding release-please on `dev` still works. The file list is derived from the base branch's `release-please-config.json` and manifest — the manifest, each package's changelog, the version files its `release-type` writes (as every strategy of release-please 17.6.0 writes them, and only the version where the file holds more, so a dependency update passes — a Cargo dependency only where it has a `path`, as release-please rewrites no registry one) and every `extra-files` entry. Not covered: `java-yoshi-mono-repo`'s `librarian.yaml`, `php-yoshi`'s client entry file, and what a workspace plugin writes beyond its strategy. A repo without a config passes.
 
 ```yaml
 on:
@@ -250,7 +250,11 @@ jobs:
     uses: kirchDev/workflows/.github/workflows/_release-owned-files.yml@<sha> # v0.x.y
 ```
 
-Require `Release-owned files / Gate`. A deliberate exception carries the **`release-please: override`** label, which keeps it visible on the pull request instead of in a ruleset bypass — create the label in the calling repo, and keep `labeled`/`unlabeled` in the trigger, because the label is read off the event.
+Require `Release-owned files / Gate`. A deliberate exception carries the **`release-please: override`** label, which keeps it visible on the pull request instead of in a ruleset bypass. Keep `labeled`/`unlabeled` in the trigger, because the label is read off the event. The body only reads labels, so create the label once in the calling repo; the failure message repeats the command:
+
+```sh
+gh label create 'release-please: override'
+```
 
 <details>
 <summary>Which publish body a repo composes on, and the prerelease fix</summary>

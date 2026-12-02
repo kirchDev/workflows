@@ -98,7 +98,8 @@ The queue bodies derive the integration branch differently: `_queue-branch.yml` 
 
 ## Required checks are `<caller-job> / Gate`
 
-- Every CI body ends in `Gate`: `needs:` every other job, `if: always()`, fails on `failure` or `cancelled`. Branch protection names only `Gate` checks — never a matrix-named job.
+- Every CI body ends in `Gate`: `needs:` every other job, `if: ${{ !cancelled() }}`, fails on `failure` or `cancelled`. Branch protection names only `Gate` checks — never a matrix-named job.
+- **`!cancelled()`, not `always()`**: under `always()` the `Gate` still runs while concurrency cancels the run around it and turns a superseded run into a red required check. This way it is cancelled with its run, the superseding run reports under the same name, and a job cancelled on its own (a timeout) still fails it.
 - `skipped` passes. `_ci-check.yml`'s and `_codeql.yml`'s `Gate` are skipped, not green, when their job was skipped on a draft.
 - `_ci-check`, `_ci-rust` and `_ci-gradle` accept `gate: false` for a caller that aggregates every job itself ([ADR-0010](docs/99.adr/0010-allow-callers-to-own-the-aggregate-gate.md)).
 
