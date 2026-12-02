@@ -472,11 +472,41 @@ test('a gate script that cannot be split completely fails, naming every part', (
     );
   assert.equal(errors.length, 2, partial.stdout);
 
-  // No splittable part at all keeps failing as before.
+  // No splittable part at all fails too, and still names every part.
   const none = resolveChecks({ check: 'oxlint . && tsc --noEmit' });
   assert.equal(none.status, 1, none.stdout + none.stderr);
-  assert.ok(none.stdout.includes('::error::'), none.stdout);
   assert.equal(none.output, '');
+  const unsplit = none.stdout
+    .split('\n')
+    .filter((line) => line.startsWith('::error::'));
+  for (const part of ['oxlint .', 'tsc --noEmit'])
+    assert.ok(
+      unsplit.some((line) => line.includes(part)),
+      none.stdout
+    );
+  assert.equal(unsplit.length, 2, none.stdout);
+});
+
+test('only an absent gate script falls back; an empty one fails', () => {
+  // Absent: the fallback tasks that exist run.
+  const absent = resolveChecks({ lint: 'oxlint .' });
+  assert.equal(absent.status, 0, absent.stdout + absent.stderr);
+  assert.equal(absent.output, 'tasks=lint\n');
+
+  // Present but empty, with the same fallback available: an error, not lint.
+  for (const check of ['', '   ']) {
+    const empty = resolveChecks({ lint: 'oxlint .', check });
+    assert.equal(empty.status, 1, empty.stdout + empty.stderr);
+    assert.equal(empty.output, '');
+    assert.ok(
+      empty.stdout
+        .split('\n')
+        .some(
+          (line) => line.startsWith('::error::') && line.includes("'check'")
+        ),
+      empty.stdout
+    );
+  }
 });
 
 test('draft pull requests skip CodeQL and leave both gates skipped, not green', () => {
