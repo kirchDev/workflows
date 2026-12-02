@@ -286,6 +286,8 @@ It resolves recursively, because a gate can chain another aggregate — `skills`
 
 The repo-specific ones come along without being listed anywhere here. Adding a check stays a `package.json` edit that CI picks up with no workflow change.
 
+A script is split only when every `&&` part is a bare `pnpm <task>` call. A nested script with any other part — a task with arguments, a raw command — runs whole as one task, so `"examples:build": "pnpm build && pnpm -r --filter \"./examples/*\" build"` stays `examples:build`. The gate script itself never runs whole: a part it cannot split fails the run with an `::error::` naming it, for the caller to move into a named script.
+
 A repo whose gate lives under another name passes it:
 
 ```yaml

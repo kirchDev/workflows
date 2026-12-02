@@ -240,25 +240,36 @@ jobs:
         run: |
           set -euo pipefail
 
-          tasks=$(node -e '
+          # The resolver prints the tasks, or exits 1 with one `::error::` line
+          # per gate part it could not resolve, which is printed here.
+          if ! tasks=$(node -e '
             const fs = require("fs");
             const scripts = JSON.parse(fs.readFileSync("package.json", "utf8")).scripts ?? {};
             const gate = scripts[process.env.GATE_SCRIPT];
 
-            // Split a script on `&&` and keep each `pnpm <task>` it calls. A
-            // task that takes arguments is left alone — it is not a bare script
-            // and running it standalone would change what it does.
-            const calls = (script) =>
-              script
-                .split("&&")
-                .map((part) => part.trim().match(/^pnpm (?:run )?([A-Za-z0-9_:.-]+)$/))
-                .filter(Boolean)
-                .map((m) => m[1]);
+            // Split a script on `&&` into the bare `pnpm <task>` calls it
+            // chains, and the parts that are not one (a task with arguments,
+            // a raw command). Running such a part standalone would change
+            // what it does, so a script is split ONLY when every part is a
+            // bare call — `calls` returns nothing otherwise.
+            const split = (script) => {
+              const parts = script.split("&&").map((part) => part.trim());
+              const matches = parts.map((part) => part.match(/^pnpm (?:run )?([A-Za-z0-9_:.-]+)$/));
+              return {
+                tasks: matches.filter(Boolean).map((m) => m[1]),
+                unresolved: parts.filter((_, i) => !matches[i])
+              };
+            };
+            const calls = (script) => {
+              const { tasks, unresolved } = split(script);
+              return unresolved.length ? [] : tasks;
+            };
 
             // RESOLVED RECURSIVELY, because a gate may chain another aggregate:
             // `skills` runs `verify`, which calls `check`, which is itself
             // `lint && format`. Stopping at the first level would collapse two
-            // checks into one line. `seen` guards a self-reference.
+            // checks into one line. `seen` guards a self-reference. A nested
+            // script that cannot be split completely runs whole, as one task.
             const seen = new Set();
             const expand = (task) => {
               if (seen.has(task)) return [];
@@ -268,7 +279,17 @@ jobs:
               return inner.length ? inner.flatMap(expand) : [task];
             };
 
-            const fromGate = gate ? calls(gate).flatMap(expand) : [];
+            // The gate itself never runs whole: a part this cannot split would
+            // vanish from CI while the gate runs it locally. Name every one,
+            // so the caller can move it into a named script.
+            const { tasks: gateTasks, unresolved } = gate ? split(gate) : { tasks: [], unresolved: [] };
+            if (gateTasks.length && unresolved.length) {
+              for (const part of unresolved)
+                console.log(`::error::The ${process.env.GATE_SCRIPT} script chains a part that is not a bare pnpm <task> call: ${part.replaceAll("%", "%25")}. Move it into a named script.`);
+              process.exit(1);
+            }
+
+            const fromGate = gateTasks.flatMap(expand);
 
             // Fall back only when the gate script is absent — an existing gate
             // that yields nothing parseable is a real problem, not a default.
@@ -277,7 +298,10 @@ jobs:
               : JSON.parse(process.env.FALLBACK).filter((t) => t in scripts);
 
             console.log([...new Set(tasks)].join(" "));
-          ')
+          '); then
+            printf '%s\n' "$tasks"
+            exit 1
+          fi
 
           if [ -z "$tasks" ]; then
             echo "::error::No checks resolved. Either package.json has no '"'"'$GATE_SCRIPT'"'"' script and none of the fallback tasks, or the gate chains commands this cannot split."

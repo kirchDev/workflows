@@ -402,6 +402,83 @@ test('the gate runs every task and fails once, naming each failure', () => {
   }
 });
 
+function resolveChecks(scripts: Record<string, string>) {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-resolve-'));
+  try {
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts }));
+    const output = join(root, 'output');
+    writeFileSync(output, '');
+    const run = spawnSync(
+      'bash',
+      ['-c', script('Resolve the checks', '_ci-check.yml')],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          GATE_SCRIPT: 'check',
+          FALLBACK: '["lint","test"]',
+          GITHUB_OUTPUT: output
+        },
+        encoding: 'utf8'
+      }
+    );
+    return { ...run, output: readFileSync(output, 'utf8') };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('a nested aggregate splits only when every part is a bare pnpm call', () => {
+  // A part with arguments keeps its whole script as one task.
+  const mixed = resolveChecks({
+    lint: 'oxlint .',
+    test: 'node --test',
+    build: 'tsdown',
+    'examples:build': 'pnpm build && pnpm -r --filter "./examples/*" build',
+    check: 'pnpm lint && pnpm test && pnpm examples:build'
+  });
+  assert.equal(mixed.status, 0, mixed.stdout + mixed.stderr);
+  assert.equal(mixed.output, 'tasks=lint test examples:build\n');
+
+  // Fully bare aggregates still expand, at any depth.
+  const bare = resolveChecks({
+    lint: 'oxlint .',
+    format: 'oxfmt --check .',
+    test: 'node --test',
+    static: 'pnpm lint && pnpm run format',
+    verify: 'pnpm static && pnpm test',
+    check: 'pnpm verify'
+  });
+  assert.equal(bare.status, 0, bare.stdout + bare.stderr);
+  assert.equal(bare.output, 'tasks=lint format test\n');
+});
+
+test('a gate script that cannot be split completely fails, naming every part', () => {
+  const partial = resolveChecks({
+    lint: 'oxlint .',
+    test: 'node --test',
+    check:
+      'pnpm lint && pnpm -r --filter "./examples/*" build && pnpm test && tsc --noEmit'
+  });
+  assert.equal(partial.status, 1, partial.stdout + partial.stderr);
+  assert.equal(partial.output, '');
+  const errors = partial.stdout
+    .split('\n')
+    .filter((line) => line.startsWith('::error::'));
+  for (const part of ['pnpm -r --filter "./examples/*" build', 'tsc --noEmit'])
+    assert.ok(
+      errors.some((line) => line.includes(part)),
+      partial.stdout
+    );
+  assert.equal(errors.length, 2, partial.stdout);
+
+  // No splittable part at all keeps failing as before.
+  const none = resolveChecks({ check: 'oxlint . && tsc --noEmit' });
+  assert.equal(none.status, 1, none.stdout + none.stderr);
+  assert.ok(none.stdout.includes('::error::'), none.stdout);
+  assert.equal(none.output, '');
+});
+
 test('draft pull requests skip CodeQL and leave both gates skipped, not green', () => {
   const codeql = readFileSync('.github/workflows/_codeql.yml', 'utf8');
   const analyze = codeql.split('\n  analyze:\n')[1]!.split('\n  gate:\n')[0]!;
