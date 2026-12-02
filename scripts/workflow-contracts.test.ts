@@ -402,6 +402,132 @@ test('the gate runs every task and fails once, naming each failure', () => {
   }
 });
 
+function resolveChecks(scripts: Record<string, string>) {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-resolve-'));
+  try {
+    writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts }));
+    const output = join(root, 'output');
+    writeFileSync(output, '');
+    const run = spawnSync(
+      'bash',
+      ['-c', script('Resolve the checks', '_ci-check.yml')],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          GATE_SCRIPT: 'check',
+          FALLBACK: '["lint","test"]',
+          GITHUB_OUTPUT: output
+        },
+        encoding: 'utf8'
+      }
+    );
+    return { ...run, output: readFileSync(output, 'utf8') };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('a nested aggregate splits only when every part is a bare pnpm call', () => {
+  // A part with arguments keeps its whole script as one task.
+  const mixed = resolveChecks({
+    lint: 'oxlint .',
+    test: 'node --test',
+    build: 'tsdown',
+    'examples:build': 'pnpm build && pnpm -r --filter "./examples/*" build',
+    check: 'pnpm lint && pnpm test && pnpm examples:build'
+  });
+  assert.equal(mixed.status, 0, mixed.stdout + mixed.stderr);
+  assert.equal(mixed.output, 'tasks=lint test examples:build\n');
+
+  // Fully bare aggregates still expand, at any depth.
+  const bare = resolveChecks({
+    lint: 'oxlint .',
+    format: 'oxfmt --check .',
+    test: 'node --test',
+    static: 'pnpm lint && pnpm run format',
+    verify: 'pnpm static && pnpm test',
+    check: 'pnpm verify'
+  });
+  assert.equal(bare.status, 0, bare.stdout + bare.stderr);
+  assert.equal(bare.output, 'tasks=lint format test\n');
+});
+
+test('a gate script that cannot be split completely fails, naming every part', () => {
+  const partial = resolveChecks({
+    lint: 'oxlint .',
+    test: 'node --test',
+    check:
+      'pnpm lint && pnpm -r --filter "./examples/*" build && pnpm test && tsc --noEmit'
+  });
+  assert.equal(partial.status, 1, partial.stdout + partial.stderr);
+  assert.equal(partial.output, '');
+  const errors = partial.stdout
+    .split('\n')
+    .filter((line) => line.startsWith('::error::'));
+  for (const part of ['pnpm -r --filter "./examples/*" build', 'tsc --noEmit'])
+    assert.ok(
+      errors.some((line) => line.includes(part)),
+      partial.stdout
+    );
+  assert.equal(errors.length, 2, partial.stdout);
+
+  // No splittable part at all fails too, and still names every part.
+  const none = resolveChecks({ check: 'oxlint . && tsc --noEmit' });
+  assert.equal(none.status, 1, none.stdout + none.stderr);
+  assert.equal(none.output, '');
+  const unsplit = none.stdout
+    .split('\n')
+    .filter((line) => line.startsWith('::error::'));
+  for (const part of ['oxlint .', 'tsc --noEmit'])
+    assert.ok(
+      unsplit.some((line) => line.includes(part)),
+      none.stdout
+    );
+  assert.equal(unsplit.length, 2, none.stdout);
+});
+
+test('a multiline gate part arrives whole in a single annotation', () => {
+  // A workflow command ends at the first line break, so an unencoded newline
+  // would cut the command the caller has to move out of the annotation.
+  const multiline = resolveChecks({
+    check: 'pnpm lint && # type checking\ntsc --noEmit'
+  });
+  assert.equal(multiline.status, 1, multiline.stdout + multiline.stderr);
+  assert.equal(multiline.output, '');
+  const lines = multiline.stdout.split('\n').filter(Boolean);
+  assert.equal(lines.length, 1, multiline.stdout);
+  assert.ok(lines[0]!.startsWith('::error::'), multiline.stdout);
+  assert.ok(
+    lines[0]!.includes(
+      "'# type checking%0Atsc --noEmit'. Move it into a named script."
+    ),
+    multiline.stdout
+  );
+});
+
+test('only an absent gate script falls back; an empty one fails', () => {
+  // Absent: the fallback tasks that exist run.
+  const absent = resolveChecks({ lint: 'oxlint .' });
+  assert.equal(absent.status, 0, absent.stdout + absent.stderr);
+  assert.equal(absent.output, 'tasks=lint\n');
+
+  // Present but empty, with the same fallback available: an error, not lint.
+  for (const check of ['', '   ']) {
+    const empty = resolveChecks({ lint: 'oxlint .', check });
+    assert.equal(empty.status, 1, empty.stdout + empty.stderr);
+    assert.equal(empty.output, '');
+    assert.ok(
+      empty.stdout
+        .split('\n')
+        .some(
+          (line) => line.startsWith('::error::') && line.includes("'check'")
+        ),
+      empty.stdout
+    );
+  }
+});
+
 test('draft pull requests skip CodeQL and leave both gates skipped, not green', () => {
   const codeql = readFileSync('.github/workflows/_codeql.yml', 'utf8');
   const analyze = codeql.split('\n  analyze:\n')[1]!.split('\n  gate:\n')[0]!;
@@ -1297,4 +1423,1028 @@ test("a release deletes only the released PR's own branch, never by prefix", () 
   );
   assert.equal(failed.status, 0, failed.log);
   assert.match(failed.log, /::warning::Could not delete/);
+});
+
+// A base commit and a head commit on top of it, the shape `_release-owned-files.yml`
+// sees once the pull request's merge commit is checked out: HEAD^1 is the base
+// branch, HEAD the change. `null` in `head` deletes the file.
+type Tree = Record<string, string | null>;
+function ownedFiles(base: Tree, head: Tree, labels: string[] = []) {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-owned-'));
+  const write = (files: Tree) => {
+    for (const [path, content] of Object.entries(files)) {
+      if (content === null) rmSync(join(root, path));
+      else {
+        mkdirSync(join(root, path, '..'), { recursive: true });
+        writeFileSync(join(root, path), content);
+      }
+    }
+    git(root, 'add', '-A');
+    git(
+      root,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'commit'
+    );
+  };
+  try {
+    git(root, 'init', '-q');
+    write(base);
+    write(head);
+    const run = spawnSync(
+      'bash',
+      [
+        '-c',
+        script(
+          'Refuse edits to release-please-owned files',
+          '_release-owned-files.yml'
+        )
+      ],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          CONFIG_FILE: 'release-please-config.json',
+          MANIFEST_FILE: '.release-please-manifest.json',
+          LABELS: JSON.stringify(labels)
+        },
+        encoding: 'utf8'
+      }
+    );
+    return { status: run.status, log: run.stdout + run.stderr };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const RELEASE_CONFIG = JSON.stringify({
+  'release-type': 'node',
+  packages: {
+    '.': {},
+    'crates/x': { 'release-type': 'rust', 'changelog-path': 'HISTORY.md' },
+    'tools/y': { 'release-type': 'simple' },
+    'go/z': { 'release-type': 'go', 'skip-changelog': true },
+    'lib/p': { 'release-type': 'php' },
+    'tools/e': {
+      'release-type': 'go',
+      'extra-files': [
+        'src/version.ts',
+        'chart.json',
+        { type: 'json', path: '/meta.json', jsonpath: '$.release.version' },
+        { type: 'toml', path: 'x.toml', jsonpath: '$.version' }
+      ]
+    }
+  }
+});
+
+const RELEASE_BASE: Tree = {
+  'release-please-config.json': RELEASE_CONFIG,
+  '.release-please-manifest.json': '{".": "1.0.0"}\n',
+  'CHANGELOG.md': '# Changelog\n',
+  'package.json': '{"name": "a", "version": "1.0.0", "dependencies": {}}\n',
+  'crates/x/HISTORY.md': '# History\n',
+  'crates/x/CHANGELOG.md': '# Not the configured changelog\n',
+  'crates/x/Cargo.toml':
+    '[package]\nname = "x"\nversion = "1.0.0"\n\n[dependencies]\nserde = "1.0.0"\n',
+  'tools/y/version.txt': '1.0.0\n',
+  'tools/y/CHANGELOG.md': '# Changelog\n',
+  'go/z/CHANGELOG.md': '# Not written: skip-changelog\n',
+  'lib/p/composer.json': '{"name": "p/p", "version": "1.0.0"}\n',
+  'tools/e/src/version.ts':
+    'export const version = "1.0.0"; // x-release-please-version\nexport const name = "e";\n',
+  'tools/e/chart.json': '{"version": "1.0.0", "name": "e"}\n',
+  'meta.json': '{"release": {"version": "1.0.0"}, "title": "e"}\n',
+  'tools/e/x.toml': 'version = "1.0.0"\ntitle = "e"\n'
+};
+
+test('a repo without a release-please config passes whatever it changes', () => {
+  const run = ownedFiles(
+    { 'CHANGELOG.md': '# Changelog\n', 'package.json': '{"version": "1.0.0"}' },
+    { 'CHANGELOG.md': '# Edited\n', 'package.json': '{"version": "2.0.0"}' }
+  );
+  assert.equal(run.status, 0, run.log);
+  assert.doesNotMatch(run.log, /::error/);
+});
+
+test('the owned files are derived from the release-please config and manifest', () => {
+  for (const [change, owned] of [
+    [{ '.release-please-manifest.json': '{".": "1.1.0"}\n' }, true],
+    [{ 'CHANGELOG.md': '# Changelog\n\n## 1.1.0\n' }, true],
+    [{ 'crates/x/HISTORY.md': '# History\n\n## 1.1.0\n' }, true],
+    [{ 'crates/x/CHANGELOG.md': '# Edited\n' }, false],
+    [{ 'tools/y/CHANGELOG.md': '# Edited\n' }, true],
+    [{ 'go/z/CHANGELOG.md': '# Edited\n' }, false],
+    [
+      {
+        'package.json':
+          '{"name": "a", "version": "1.1.0", "dependencies": {}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'package.json':
+          '{"name": "a", "version": "1.0.0", "dependencies": {"b": "1"}}\n'
+      },
+      false
+    ],
+    [
+      {
+        'crates/x/Cargo.toml':
+          '[package]\nname = "x"\nversion = "1.1.0"\n\n[dependencies]\nserde = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'crates/x/Cargo.toml':
+          '[package]\nname = "x"\nversion = "1.0.0"\n\n[dependencies]\nserde = "1.1.0"\n'
+      },
+      false
+    ],
+    [{ 'tools/y/version.txt': '1.1.0\n' }, true],
+    [{ 'lib/p/composer.json': '{"name": "p/p", "version": "1.1.0"}\n' }, true],
+    [
+      { 'lib/p/composer.json': '{"name": "p/renamed", "version": "1.0.0"}\n' },
+      false
+    ],
+    [
+      {
+        'tools/e/src/version.ts':
+          'export const version = "1.1.0"; // x-release-please-version\nexport const name = "e";\n'
+      },
+      true
+    ],
+    [
+      {
+        'tools/e/src/version.ts':
+          'export const version = "1.0.0"; // x-release-please-version\nexport const name = "f";\n'
+      },
+      false
+    ],
+    [{ 'tools/e/chart.json': '{"version": "1.1.0", "name": "e"}\n' }, true],
+    [{ 'tools/e/chart.json': '{"version": "1.0.0", "name": "f"}\n' }, false],
+    [
+      { 'meta.json': '{"release": {"version": "1.1.0"}, "title": "e"}\n' },
+      true
+    ],
+    [
+      { 'meta.json': '{"release": {"version": "1.0.0"}, "title": "f"}\n' },
+      false
+    ],
+    [{ 'tools/e/x.toml': 'version = "1.0.0"\ntitle = "f"\n' }, true]
+  ] as [Tree, boolean][]) {
+    const [path] = Object.keys(change);
+    const run = ownedFiles(RELEASE_BASE, change);
+    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
+    if (owned)
+      assert.ok(
+        run.log.includes(`::error file=${path}::`),
+        `${path}: ${run.log}`
+      );
+    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
+  }
+});
+
+// One package per strategy whose version files go beyond a manifest field.
+// Every file carries a dependency beside the version, so a fixture can bump
+// either one: release-please writes only the version.
+const STRATEGY_CONFIG = JSON.stringify({
+  packages: {
+    'go/g': { 'release-type': 'go', 'version-file': 'version.go' },
+    'node/n': { 'release-type': 'node' },
+    'py/p': { 'release-type': 'python' },
+    'rust/w': { 'release-type': 'rust' },
+    'rust/s': { 'release-type': 'rust' },
+    'rust/r': { 'release-type': 'rust' }
+  }
+});
+
+const CARGO_LOCK = (own: Record<string, string>, serde: string) =>
+  [
+    'version = 3',
+    ...Object.entries(own).map(
+      ([name, version]) =>
+        `[[package]]\nname = "${name}"\nversion = "${version}"\ndependencies = [\n "serde",\n]`
+    ),
+    `[[package]]\nname = "serde"\nversion = "${serde}"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\nchecksum = "0123"`
+  ].join('\n\n') + '\n';
+
+const NODE_LOCK = (own: string, dep: string) =>
+  JSON.stringify({
+    name: 'n',
+    version: own,
+    lockfileVersion: 3,
+    packages: {
+      '': { name: 'n', version: own },
+      'node_modules/left-pad': { version: dep }
+    }
+  }) + '\n';
+
+const RUST_REGISTRY_A = (registry: string, table: string, byPath: string) =>
+  `[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nb = "${registry}"\n\n` +
+  `[dev-dependencies]\nb = { version = "${table}" }\n\n` +
+  `[target.'cfg(unix)'.dependencies]\nb = { path = "../b", version = "${byPath}" }\n`;
+
+const STRATEGY_BASE: Tree = {
+  'release-please-config.json': STRATEGY_CONFIG,
+  '.release-please-manifest.json': '{}\n',
+  'go/g/version.go':
+    'package g\n\nconst Version = "1.0.0"\n\nconst Dependency = "1.0.0"\n',
+  'node/n/package.json': '{"name": "n", "version": "1.0.0"}\n',
+  'node/n/npm-shrinkwrap.json': NODE_LOCK('1.0.0', '1.0.0'),
+  'node/n/samples/package.json':
+    '{"dependencies": {"n": "^1.0.0", "left-pad": "1.0.0"}}\n',
+  'py/p/pyproject.toml':
+    '[project]\nname = "my-pkg"\nversion = "1.0.0"\ndependencies = [\n  "requests>=2.0",\n]\n',
+  'py/p/setup.cfg':
+    '[metadata]\nname = my-pkg\nversion = 1.0.0\n\n[options]\ninstall_requires = requests>=2.0\n',
+  'py/p/setup.py':
+    'setup(name="my-pkg", version="1.0.0", install_requires=["requests>=2.0"])\n',
+  'py/p/src/my_pkg/__init__.py': '__version__ = "1.0.0"\nrequires = "2.0"\n',
+  'py/p/lib/version.py': "__version__ = '1.0.0'\nrequires = '2.0'\n",
+  'rust/w/Cargo.toml':
+    '[workspace]\nmembers = ["a", "b"]\n\n[workspace.dependencies]\nserde = "1.0.0"\n',
+  'rust/w/a/Cargo.toml':
+    '[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nb = { path = "../b", version = "1.0.0" }\nserde = "1.0.0"\n',
+  'rust/w/b/Cargo.toml':
+    '[package]\nname = "b"\nversion = "1.0.0"\n\n[target.\'cfg(unix)\'.dependencies]\nlibc = "0.2.0"\n',
+  'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.0.0', b: '1.0.0' }, '1.0.0'),
+  'rust/s/Cargo.toml':
+    '[package]\nname = "s"\n"version" = "1.0.0"\n\n[dependencies]\nserde = "1.0.0"\n',
+  'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.0.0' }, '1.0.0'),
+  // a workspace whose crate `a` depends on `b` from the registry and, for one
+  // target only, by path: the Cargo updater rewrites only the path dependency
+  'rust/r/Cargo.toml': '[workspace]\nmembers = ["a", "b"]\n',
+  'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.0.0', '1.0.0', '1.0.0'),
+  'rust/r/b/Cargo.toml': '[package]\nname = "b"\nversion = "1.0.0"\n'
+};
+
+test('the version files each strategy writes are owned, and only their version', () => {
+  for (const [change, owned] of [
+    // go: the configured version-file's `const Version`
+    [
+      {
+        'go/g/version.go':
+          'package g\n\nconst Version = "1.1.0"\n\nconst Dependency = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'go/g/version.go':
+          'package g\n\nconst Version = "1.0.0"\n\nconst Dependency = "1.1.0"\n'
+      },
+      false
+    ],
+    // node: npm-shrinkwrap.json beside package-lock.json, and the samples
+    [{ 'node/n/npm-shrinkwrap.json': NODE_LOCK('1.1.0', '1.0.0') }, true],
+    [{ 'node/n/npm-shrinkwrap.json': NODE_LOCK('1.0.0', '1.1.0') }, false],
+    [
+      {
+        'node/n/samples/package.json':
+          '{"dependencies": {"n": "^1.1.0", "left-pad": "1.0.0"}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'node/n/samples/package.json':
+          '{"dependencies": {"n": "^1.0.0", "left-pad": "1.1.0"}}\n'
+      },
+      false
+    ],
+    // python: pyproject, setup.cfg, setup.py, the package's __init__ and any version.py
+    [
+      {
+        'py/p/pyproject.toml':
+          '[project]\nname = "my-pkg"\nversion = "1.1.0"\ndependencies = [\n  "requests>=2.0",\n]\n'
+      },
+      true
+    ],
+    [
+      {
+        'py/p/pyproject.toml':
+          '[project]\nname = "my-pkg"\nversion = "1.0.0"\ndependencies = [\n  "requests>=2.1",\n]\n'
+      },
+      false
+    ],
+    [
+      {
+        'py/p/setup.cfg':
+          '[metadata]\nname = my-pkg\nversion = 1.1.0\n\n[options]\ninstall_requires = requests>=2.0\n'
+      },
+      true
+    ],
+    [
+      {
+        'py/p/setup.cfg':
+          '[metadata]\nname = my-pkg\nversion = 1.0.0\n\n[options]\ninstall_requires = requests>=2.1\n'
+      },
+      false
+    ],
+    [
+      {
+        'py/p/setup.py':
+          'setup(name="my-pkg", version="1.1.0", install_requires=["requests>=2.0"])\n'
+      },
+      true
+    ],
+    [
+      {
+        'py/p/setup.py':
+          'setup(name="my-pkg", version="1.0.0", install_requires=["requests>=2.1"])\n'
+      },
+      false
+    ],
+    [
+      {
+        'py/p/src/my_pkg/__init__.py':
+          '__version__ = "1.1.0"\nrequires = "2.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'py/p/src/my_pkg/__init__.py':
+          '__version__ = "1.0.0"\nrequires = "2.1"\n'
+      },
+      false
+    ],
+    [
+      { 'py/p/lib/version.py': "__version__ = '1.1.0'\nrequires = '2.0'\n" },
+      true
+    ],
+    [
+      { 'py/p/lib/version.py': "__version__ = '1.0.0'\nrequires = '2.1'\n" },
+      false
+    ],
+    // rust workspace: every member manifest, the path dependency on a member,
+    // and the members' own entries in Cargo.lock
+    [
+      {
+        'rust/w/a/Cargo.toml':
+          '[package]\nname = "a"\nversion = "1.1.0"\n\n[dependencies]\nb = { path = "../b", version = "1.0.0" }\nserde = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'rust/w/a/Cargo.toml':
+          '[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nb = { path = "../b", version = "1.1.0" }\nserde = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'rust/w/a/Cargo.toml':
+          '[package]\nname = "a"\nversion = "1.0.0"\n\n[dependencies]\nb = { path = "../b", version = "1.0.0" }\nserde = "1.1.0"\n'
+      },
+      false
+    ],
+    [
+      {
+        'rust/w/b/Cargo.toml':
+          '[package]\nname = "b"\nversion = "1.1.0"\n\n[target.\'cfg(unix)\'.dependencies]\nlibc = "0.2.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'rust/w/b/Cargo.toml':
+          '[package]\nname = "b"\nversion = "1.0.0"\n\n[target.\'cfg(unix)\'.dependencies]\nlibc = "0.2.1"\n'
+      },
+      false
+    ],
+    [
+      {
+        'rust/w/Cargo.toml':
+          '[workspace]\nmembers = ["a", "b"]\n\n[workspace.dependencies]\nserde = "1.1.0"\n'
+      },
+      false
+    ],
+    [
+      { 'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.1.0', b: '1.0.0' }, '1.0.0') },
+      true
+    ],
+    [
+      { 'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.0.0', b: '1.0.0' }, '1.1.0') },
+      false
+    ],
+    // rust single crate: its own Cargo.lock entry
+    [{ 'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.1.0' }, '1.0.0') }, true],
+    [{ 'rust/s/Cargo.lock': CARGO_LOCK({ s: '1.0.0' }, '1.1.0') }, false],
+    // rust: a dependency on a workspace crate is release-please's only with a
+    // `path`; from the registry it is an ordinary dependency update
+    [
+      { 'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.1.0', '1.0.0', '1.0.0') },
+      false
+    ],
+    [
+      { 'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.0.0', '1.1.0', '1.0.0') },
+      false
+    ],
+    [
+      { 'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.0.0', '1.0.0', '1.1.0') },
+      true
+    ]
+  ] as [Tree, boolean][]) {
+    const [path] = Object.keys(change);
+    const run = ownedFiles(STRATEGY_BASE, change);
+    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
+    if (owned)
+      assert.ok(
+        run.log.includes(`::error file=${path}::`),
+        `${path}: ${run.log}`
+      );
+    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
+  }
+});
+
+test('the Cargo version compares as the parsed TOML value, not as the line', () => {
+  const spaced = ownedFiles(RELEASE_BASE, {
+    'crates/x/Cargo.toml':
+      '[package]\nname = "x"\nversion   =   "1.0.0" # spacing only\n\n[dependencies]\nserde = "1.0.0"\n'
+  });
+  assert.equal(spaced.status, 0, spaced.log);
+  assert.doesNotMatch(spaced.log, /::error/);
+
+  const quoted = ownedFiles(STRATEGY_BASE, {
+    'rust/s/Cargo.toml':
+      '[package]\nname = "s"\n"version" = "1.1.0"\n\n[dependencies]\nserde = "1.0.0"\n'
+  });
+  assert.equal(quoted.status, 1, quoted.log);
+  assert.ok(
+    quoted.log.includes('::error file=rust/s/Cargo.toml::'),
+    quoted.log
+  );
+
+  const dependency = ownedFiles(STRATEGY_BASE, {
+    'rust/s/Cargo.toml':
+      '[package]\nname = "s"\n"version" = "1.0.0"\n\n[dependencies]\nserde = "1.1.0"\n'
+  });
+  assert.equal(dependency.status, 0, dependency.log);
+});
+
+// One package for each remaining strategy of release-please 17.6.0. As above,
+// every file carries something beside the version, so a fixture can change
+// either: release-please writes only the version.
+const OTHER_CONFIG = JSON.stringify({
+  packages: {
+    'helm/c': { 'release-type': 'helm' },
+    'ruby/d': {
+      'release-type': 'ruby',
+      component: 'demo',
+      'version-file': 'lib/demo/version.rb'
+    },
+    'ruby/y': { 'release-type': 'ruby-yoshi', component: 'google-cloud-y' },
+    'dart/d': { 'release-type': 'dart' },
+    'elixir/e': { 'release-type': 'elixir' },
+    'bazel/b': { 'release-type': 'bazel' },
+    'r/r': { 'release-type': 'r' },
+    'sfdx/s': { 'release-type': 'sfdx' },
+    'expo/x': { 'release-type': 'expo' },
+    'go/y': { 'release-type': 'go-yoshi' },
+    'ocaml/o': { 'release-type': 'ocaml' },
+    'tf/m': { 'release-type': 'terraform-module' },
+    'krm/k': { 'release-type': 'krm-blueprint' },
+    'java/m': { 'release-type': 'maven' },
+    'java/y': { 'release-type': 'java-yoshi' },
+    'java/j': { 'release-type': 'java', 'extra-files': ['src/V.java'] },
+    'dotnet/z': { 'release-type': 'dotnet-yoshi' },
+    'php/y': { 'release-type': 'php-yoshi' }
+  }
+});
+
+const HELM_CHART = (version: string, description: string, redis: string) =>
+  `apiVersion: v2\nname: c\ndescription: ${description}\nversion: ${version}\nappVersion: "1.0.0"\ndependencies:\n  - name: redis\n    version: ${redis}\n`;
+const GEMFILE_LOCK = (demo: string, rake: string) =>
+  `PATH\n  remote: .\n  specs:\n    demo (${demo})\n      rake (>= 13.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    rake (${rake})\n`;
+const MAVEN_POM = (parent: string, own: string, dependency: string) =>
+  `<?xml version="1.0"?>\n<project>\n  <!-- <version>0.0.0</version> -->\n  <parent>\n    <groupId>p</groupId>\n    <version>${parent}</version>\n  </parent>\n  <artifactId>m</artifactId>\n  <version>${own}</version>\n  <dependencies>\n    <dependency>\n      <artifactId>d</artifactId>\n      <version>${dependency}</version>\n    </dependency>\n  </dependencies>\n</project>\n`;
+const MAVEN_MODULE = (parent: string, dependency: string) =>
+  `<project>\n  <parent>\n    <artifactId>m</artifactId>\n    <version>${parent}</version>\n  </parent>\n  <artifactId>sub</artifactId>\n  <dependencies>\n    <dependency>\n      <artifactId>d</artifactId>\n      <version>${dependency}</version>\n    </dependency>\n  </dependencies>\n</project>\n`;
+const YOSHI_POM = (own: string, dependency: string) =>
+  `<project>\n  <version>${own}</version><!-- {x-version-update:y:current} -->\n  <dependencies>\n    <dependency>\n      <version>${dependency}</version>\n    </dependency>\n  </dependencies>\n</project>\n`;
+
+const OTHER_BASE: Tree = {
+  'release-please-config.json': OTHER_CONFIG,
+  '.release-please-manifest.json': '{}\n',
+  'helm/c/Chart.yaml': HELM_CHART('1.0.0', 'A chart', '1.0.0'),
+  'ruby/d/lib/demo/version.rb':
+    'module Demo\n  VERSION = "1.0.0"\n  NAME = "demo"\nend\n',
+  'ruby/d/Gemfile.lock': GEMFILE_LOCK('1.0.0', '13.0.0'),
+  'ruby/y/lib/google/cloud/y/version.rb':
+    'module Y\n  VERSION = "1.0.0"\nend\n',
+  'dart/d/pubspec.yaml':
+    'name: d\nversion: 1.0.0+1\ndependencies:\n  http: ^1.0.0\n',
+  'elixir/e/mix.exs':
+    'defmodule E.MixProject do\n  def project do\n    [app: :e, version: "1.0.0", deps: [{:jason, "~> 1.0"}]]\n  end\nend\n',
+  'bazel/b/MODULE.bazel':
+    'module(\n    name = "b",\n    version = "1.0.0",\n)\n\nbazel_dep(name = "rules_go", version = "0.40.0")\n',
+  'r/r/DESCRIPTION': 'Package: r\nVersion: 1.0.0\nImports: dplyr (>= 1.0.0)\n',
+  'r/r/NEWS.md': '# r 1.0.0\n',
+  'r/r/CHANGELOG.md': '# Not the configured changelog\n',
+  'sfdx/s/sfdx-project.json':
+    '{"packageDirectories": [{"path": "force-app", "default": true, "versionNumber": "1.0.0.NEXT"}], "sourceApiVersion": "58.0"}\n',
+  'expo/x/package.json': '{"name": "x", "version": "1.0.0"}\n',
+  'expo/x/app.json':
+    '{"expo": {"slug": "x", "version": "1.0.0", "ios": {"buildNumber": "1.0.0"}, "android": {"versionCode": 10010000}}}\n',
+  'go/y/internal/version.go':
+    'package internal\n\nconst Version = "1.0.0"\n\nconst Dependency = "1.0.0"\n',
+  'go/y/CHANGES.md': '# Changes\n',
+  'ocaml/o/o.opam':
+    'opam-version: "2.0"\nversion: "1.0.0"\ndepends: [ "dune" {>= "3.0"} ]\n',
+  'ocaml/o/dune-project': '(lang dune 3.0)\n(version 1.0.0)\n(name o)\n',
+  'ocaml/o/esy.json':
+    '{"name": "o", "version": "1.0.0", "dependencies": {"x": "1.0.0"}}\n',
+  'tf/m/README.md':
+    'module "m" {\n  source  = "x/m/google"\n  version = "~> 1.0"\n}\n',
+  'tf/m/modules/sub/versions.tf':
+    'terraform {\n  required_version = ">= 1.3"\n  provider_meta "google" {\n    module_name = "blueprints/terraform/m/v1.0.0"\n  }\n}\n',
+  'tf/m/metadata.yaml': 'spec:\n  info:\n    title: m\n    version: 1.0.0\n',
+  'krm/k/k.yaml':
+    'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: k\n  annotations:\n    cnrm.cloud.google.com/blueprint: cnrm/landing-zone/v1.0.0\n',
+  'java/m/pom.xml': MAVEN_POM('3.0.0', '1.0.0', '2.0.0'),
+  'java/m/sub/pom.xml': MAVEN_MODULE('1.0.0', '2.0.0'),
+  'java/y/versions.txt': '# Format:\ny:1.0.0:1.0.0\n',
+  'java/y/pom.xml': YOSHI_POM('1.0.0', '2.0.0'),
+  'java/j/src/V.java':
+    'String V = "1.0.0"; // x-release-please-released-version\nString N = "j";\n',
+  'apis/apis.json':
+    '{"apis": [{"id": "z", "version": "1.0.0"}, {"id": "other", "version": "2.0.0"}]}\n',
+  'dotnet/z/docs/history.md': '# History\n',
+  'php/y/VERSION': '1.0.0\n',
+  'php/y/composer.json':
+    '{"name": "y", "version": "1.0.0", "replace": {"y/a": "1.0.0"}, "require": {"php": ">=8.0"}}\n',
+  'php/y/A/VERSION': '1.0.0\n'
+};
+
+test("every other strategy's version files are owned, and only their version", () => {
+  for (const [change, owned] of [
+    // helm: Chart.yaml's top-level version, not its description or a dependency's
+    [{ 'helm/c/Chart.yaml': HELM_CHART('1.1.0', 'A chart', '1.0.0') }, true],
+    [{ 'helm/c/Chart.yaml': HELM_CHART('1.0.0', 'The chart', '1.0.0') }, false],
+    [{ 'helm/c/Chart.yaml': HELM_CHART('1.0.0', 'A chart', '1.1.0') }, false],
+    // ruby: the configured version-file, and the gem's own Gemfile.lock entry
+    [
+      {
+        'ruby/d/lib/demo/version.rb':
+          'module Demo\n  VERSION = "1.1.0"\n  NAME = "demo"\nend\n'
+      },
+      true
+    ],
+    [
+      {
+        'ruby/d/lib/demo/version.rb':
+          'module Demo\n  VERSION = "1.0.0"\n  NAME = "renamed"\nend\n'
+      },
+      false
+    ],
+    [{ 'ruby/d/Gemfile.lock': GEMFILE_LOCK('1.1.0', '13.0.0') }, true],
+    [{ 'ruby/d/Gemfile.lock': GEMFILE_LOCK('1.0.0', '13.1.0') }, false],
+    // ruby-yoshi: the version file derived from the component
+    [
+      {
+        'ruby/y/lib/google/cloud/y/version.rb':
+          'module Y\n  VERSION = "1.1.0"\nend\n'
+      },
+      true
+    ],
+    // dart: pubspec.yaml's version
+    [
+      {
+        'dart/d/pubspec.yaml':
+          'name: d\nversion: 1.1.0+1\ndependencies:\n  http: ^1.0.0\n'
+      },
+      true
+    ],
+    [
+      {
+        'dart/d/pubspec.yaml':
+          'name: d\nversion: 1.0.0+1\ndependencies:\n  http: ^1.1.0\n'
+      },
+      false
+    ],
+    // elixir: mix.exs's version
+    [
+      {
+        'elixir/e/mix.exs':
+          'defmodule E.MixProject do\n  def project do\n    [app: :e, version: "1.1.0", deps: [{:jason, "~> 1.0"}]]\n  end\nend\n'
+      },
+      true
+    ],
+    [
+      {
+        'elixir/e/mix.exs':
+          'defmodule E.MixProject do\n  def project do\n    [app: :e, version: "1.0.0", deps: [{:jason, "~> 1.1"}]]\n  end\nend\n'
+      },
+      false
+    ],
+    // bazel: the module's version in MODULE.bazel
+    [
+      {
+        'bazel/b/MODULE.bazel':
+          'module(\n    name = "b",\n    version = "1.1.0",\n)\n\nbazel_dep(name = "rules_go", version = "0.40.0")\n'
+      },
+      true
+    ],
+    [
+      {
+        'bazel/b/MODULE.bazel':
+          'module(\n    name = "b",\n    version = "1.0.0",\n)\n\nbazel_dep(name = "rules_go", version = "0.41.0")\n'
+      },
+      false
+    ],
+    // r: DESCRIPTION's Version, and NEWS.md as its changelog
+    [
+      {
+        'r/r/DESCRIPTION':
+          'Package: r\nVersion: 1.1.0\nImports: dplyr (>= 1.0.0)\n'
+      },
+      true
+    ],
+    [
+      {
+        'r/r/DESCRIPTION':
+          'Package: r\nVersion: 1.0.0\nImports: dplyr (>= 1.1.0)\n'
+      },
+      false
+    ],
+    [{ 'r/r/NEWS.md': '# r 1.1.0\n' }, true],
+    [{ 'r/r/CHANGELOG.md': '# Edited\n' }, false],
+    // sfdx: the default package directory's versionNumber
+    [
+      {
+        'sfdx/s/sfdx-project.json':
+          '{"packageDirectories": [{"path": "force-app", "default": true, "versionNumber": "1.1.0.NEXT"}], "sourceApiVersion": "58.0"}\n'
+      },
+      true
+    ],
+    [
+      {
+        'sfdx/s/sfdx-project.json':
+          '{"packageDirectories": [{"path": "force-app", "default": true, "versionNumber": "1.0.0.NEXT"}], "sourceApiVersion": "59.0"}\n'
+      },
+      false
+    ],
+    // expo: the node files, plus app.json's versions
+    [{ 'expo/x/package.json': '{"name": "x", "version": "1.1.0"}\n' }, true],
+    [
+      {
+        'expo/x/app.json':
+          '{"expo": {"slug": "x", "version": "1.0.0", "ios": {"buildNumber": "1.0.0"}, "android": {"versionCode": 10010100}}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'expo/x/app.json':
+          '{"expo": {"slug": "y", "version": "1.0.0", "ios": {"buildNumber": "1.0.0"}, "android": {"versionCode": 10010000}}}\n'
+      },
+      false
+    ],
+    // go-yoshi: internal/version.go, and CHANGES.md as its changelog
+    [
+      {
+        'go/y/internal/version.go':
+          'package internal\n\nconst Version = "1.1.0"\n\nconst Dependency = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'go/y/internal/version.go':
+          'package internal\n\nconst Version = "1.0.0"\n\nconst Dependency = "1.1.0"\n'
+      },
+      false
+    ],
+    [{ 'go/y/CHANGES.md': '# Edited\n' }, true],
+    // ocaml: every opam file, dune-project and every JSON file's version
+    [
+      {
+        'ocaml/o/o.opam':
+          'opam-version: "2.0"\nversion: "1.1.0"\ndepends: [ "dune" {>= "3.0"} ]\n'
+      },
+      true
+    ],
+    [
+      {
+        'ocaml/o/o.opam':
+          'opam-version: "2.0"\nversion: "1.0.0"\ndepends: [ "dune" {>= "3.1"} ]\n'
+      },
+      false
+    ],
+    [
+      {
+        'ocaml/o/dune-project': '(lang dune 3.0)\n(version 1.1.0)\n(name o)\n'
+      },
+      true
+    ],
+    [
+      {
+        'ocaml/o/dune-project': '(lang dune 3.1)\n(version 1.0.0)\n(name o)\n'
+      },
+      false
+    ],
+    [
+      {
+        'ocaml/o/esy.json':
+          '{"name": "o", "version": "1.1.0", "dependencies": {"x": "1.0.0"}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'ocaml/o/esy.json':
+          '{"name": "o", "version": "1.0.0", "dependencies": {"x": "1.1.0"}}\n'
+      },
+      false
+    ],
+    // terraform-module: README, every versions.tf and metadata.yaml
+    [
+      {
+        'tf/m/README.md':
+          'module "m" {\n  source  = "x/m/google"\n  version = "~> 1.1"\n}\n'
+      },
+      true
+    ],
+    [
+      {
+        'tf/m/README.md':
+          'module "m" {\n  source  = "x/m/google-renamed"\n  version = "~> 1.0"\n}\n'
+      },
+      false
+    ],
+    [
+      {
+        'tf/m/modules/sub/versions.tf':
+          'terraform {\n  required_version = ">= 1.3"\n  provider_meta "google" {\n    module_name = "blueprints/terraform/m/v1.1.0"\n  }\n}\n'
+      },
+      true
+    ],
+    [
+      {
+        'tf/m/modules/sub/versions.tf':
+          'terraform {\n  required_version = ">= 1.4"\n  provider_meta "google" {\n    module_name = "blueprints/terraform/m/v1.0.0"\n  }\n}\n'
+      },
+      false
+    ],
+    [
+      {
+        'tf/m/metadata.yaml':
+          'spec:\n  info:\n    title: m\n    version: 1.1.0\n'
+      },
+      true
+    ],
+    [
+      {
+        'tf/m/metadata.yaml':
+          'spec:\n  info:\n    title: n\n    version: 1.0.0\n'
+      },
+      false
+    ],
+    // krm-blueprint: the blueprint annotation in every attributed yaml file
+    [
+      {
+        'krm/k/k.yaml':
+          'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: k\n  annotations:\n    cnrm.cloud.google.com/blueprint: cnrm/landing-zone/v1.1.0\n'
+      },
+      true
+    ],
+    [
+      {
+        'krm/k/k.yaml':
+          'apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: renamed\n  annotations:\n    cnrm.cloud.google.com/blueprint: cnrm/landing-zone/v1.0.0\n'
+      },
+      false
+    ],
+    // maven: each pom.xml's own version, or its parent's where it has none
+    [{ 'java/m/pom.xml': MAVEN_POM('3.0.0', '1.1.0', '2.0.0') }, true],
+    [{ 'java/m/pom.xml': MAVEN_POM('3.1.0', '1.0.0', '2.0.0') }, false],
+    [{ 'java/m/pom.xml': MAVEN_POM('3.0.0', '1.0.0', '2.1.0') }, false],
+    [{ 'java/m/sub/pom.xml': MAVEN_MODULE('1.1.0', '2.0.0') }, true],
+    [{ 'java/m/sub/pom.xml': MAVEN_MODULE('1.0.0', '2.1.0') }, false],
+    // java-yoshi: versions.txt and the x-version-update lines
+    [{ 'java/y/versions.txt': '# Format:\ny:1.1.0:1.1.0\n' }, true],
+    [{ 'java/y/pom.xml': YOSHI_POM('1.1.0', '2.0.0') }, true],
+    [{ 'java/y/pom.xml': YOSHI_POM('1.0.0', '2.1.0') }, false],
+    // java: the x-release-please-released lines of an extra file
+    [
+      {
+        'java/j/src/V.java':
+          'String V = "1.1.0"; // x-release-please-released-version\nString N = "j";\n'
+      },
+      true
+    ],
+    [
+      {
+        'java/j/src/V.java':
+          'String V = "1.0.0"; // x-release-please-released-version\nString N = "k";\n'
+      },
+      false
+    ],
+    // dotnet-yoshi: its own entry in the root apis/apis.json, and docs/history.md
+    [
+      {
+        'apis/apis.json':
+          '{"apis": [{"id": "z", "version": "1.1.0"}, {"id": "other", "version": "2.0.0"}]}\n'
+      },
+      true
+    ],
+    [
+      {
+        'apis/apis.json':
+          '{"apis": [{"id": "z", "version": "1.0.0"}, {"id": "other", "version": "2.1.0"}]}\n'
+      },
+      false
+    ],
+    [{ 'dotnet/z/docs/history.md': '# Edited\n' }, true],
+    // php-yoshi: every VERSION file and composer.json's version and replace
+    [{ 'php/y/VERSION': '1.1.0\n' }, true],
+    [{ 'php/y/A/VERSION': '1.1.0\n' }, true],
+    [
+      {
+        'php/y/composer.json':
+          '{"name": "y", "version": "1.0.0", "replace": {"y/a": "1.1.0"}, "require": {"php": ">=8.0"}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'php/y/composer.json':
+          '{"name": "y", "version": "1.0.0", "replace": {"y/a": "1.0.0"}, "require": {"php": ">=8.1"}}\n'
+      },
+      false
+    ]
+  ] as [Tree, boolean][]) {
+    const [path] = Object.keys(change);
+    const run = ownedFiles(OTHER_BASE, change);
+    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
+    if (owned)
+      assert.ok(
+        run.log.includes(`::error file=${path}::`),
+        `${path}: ${run.log}`
+      );
+    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
+  }
+});
+
+test('adding a missing owned file passes, deleting an existing one fails', () => {
+  const { 'CHANGELOG.md': _, ...withoutChangelog } = RELEASE_BASE;
+  const added = ownedFiles(withoutChangelog, {
+    'CHANGELOG.md': '# Changelog\n'
+  });
+  assert.equal(added.status, 0, added.log);
+
+  const onboarded = ownedFiles(
+    { 'package.json': '{"version": "0.0.0"}\n' },
+    {
+      'release-please-config.json': RELEASE_CONFIG,
+      '.release-please-manifest.json': '{".": "0.0.0"}\n',
+      'CHANGELOG.md': '# Changelog\n'
+    }
+  );
+  assert.equal(onboarded.status, 0, onboarded.log);
+
+  for (const path of [
+    '.release-please-manifest.json',
+    'CHANGELOG.md',
+    'tools/y/version.txt'
+  ]) {
+    const deleted = ownedFiles(RELEASE_BASE, { [path]: null });
+    assert.equal(deleted.status, 1, `${path}: ${deleted.log}`);
+    assert.ok(deleted.log.includes(`::error file=${path}::`), deleted.log);
+    assert.match(deleted.log, /deleted/u);
+  }
+});
+
+test("the base branch's config decides, so a pull request cannot drop its own check", () => {
+  const run = ownedFiles(RELEASE_BASE, {
+    'release-please-config.json': null,
+    'CHANGELOG.md': '# Edited\n'
+  });
+  assert.equal(run.status, 1, run.log);
+  assert.ok(run.log.includes('::error file=CHANGELOG.md::'), run.log);
+});
+
+test('the failure names the file and why release-please owns it; the label overrides it visibly', () => {
+  const change = {
+    'CHANGELOG.md': '# Edited\n',
+    'package.json': '{"name": "a", "version": "9.9.9", "dependencies": {}}\n'
+  };
+  const refused = ownedFiles(RELEASE_BASE, change);
+  assert.equal(refused.status, 1, refused.log);
+  const lines = refused.log.split('\n');
+  const changelog = lines.find((line) =>
+    line.startsWith('::error file=CHANGELOG.md::')
+  );
+  const version = lines.find((line) =>
+    line.startsWith('::error file=package.json::')
+  );
+  assert.ok(changelog && version, refused.log);
+  assert.match(changelog, /changelog/iu);
+  assert.match(version, /"version"/u);
+  for (const line of [changelog, version]) {
+    assert.match(line, /release-please/u);
+    assert.match(line, /release-please: override/u);
+    // The body only reads labels, so the caller creates it — say how.
+    assert.ok(
+      line.includes("gh label create 'release-please: override'"),
+      line
+    );
+  }
+
+  const overridden = ownedFiles(RELEASE_BASE, change, [
+    'feature',
+    'release-please: override'
+  ]);
+  assert.equal(overridden.status, 0, overridden.log);
+  assert.doesNotMatch(overridden.log, /::error/);
+  assert.ok(
+    overridden.log.includes('::warning file=CHANGELOG.md::'),
+    overridden.log
+  );
+  assert.ok(
+    overridden.log.includes('::warning file=package.json::'),
+    overridden.log
+  );
+
+  const unrelated = ownedFiles(RELEASE_BASE, change, ['override']);
+  assert.equal(unrelated.status, 1, unrelated.log);
+});
+
+test('owned files are checked only on pull requests into the integration branch, behind a Gate', () => {
+  const body = readFileSync(
+    '.github/workflows/_release-owned-files.yml',
+    'utf8'
+  );
+  assert.match(body, /^on:\n  workflow_call:\n/mu);
+  const condition = (job: string) => {
+    const match = body
+      .split(`\n  ${job}:\n`)[1]
+      ?.match(/^    if: (.+)$/mu)?.[1];
+    assert.ok(match, `Missing if: on ${job}`);
+    return match;
+  };
+  const check = condition('check');
+  for (const [event, base, runs] of [
+    ['pull_request', 'dev', true],
+    ['pull_request', 'main', false],
+    ['pull_request', 'stage', false],
+    ['push', undefined, false]
+  ] as const) {
+    const github = {
+      event_name: event,
+      event: base ? { pull_request: { base: { ref: base } } } : {}
+    };
+    assert.equal(evaluate(check, { github }), runs, `${event} into ${base}`);
+  }
+
+  const gate = body.split('\n  gate:\n')[1]!;
+  assert.match(gate, /^    name: Gate$/mu);
+  assert.ok(gate.includes('needs: [check]'));
+  // `!cancelled()`, as in every CI body: the gate answers a failed or skipped
+  // `check`, but is cancelled with a run concurrency supersedes, so that run
+  // leaves no red required check behind.
+  for (const cancelled of [false, true])
+    assert.equal(
+      evaluate(condition('gate'), {
+        'always()': true,
+        'cancelled()': cancelled
+      }),
+      !cancelled,
+      `gate with cancelled() ${cancelled}`
+    );
+  const command = gate
+    .split('        run: |\n')[1]!
+    .split('\n')
+    .filter((line) => line.startsWith('          '))
+    .map((line) => line.slice(10))
+    .join('\n');
+  for (const result of ['success', 'skipped', 'failure', 'cancelled']) {
+    const run = spawnSync('bash', ['-c', command], {
+      env: { ...process.env, RESULTS: result },
+      encoding: 'utf8'
+    });
+    assert.equal(run.status, ['success', 'skipped'].includes(result) ? 0 : 1);
+  }
+
+  // The label is read off the event, so adding or removing it must start a
+  // fresh run — a re-run replays the old payload.
+  const stub = readFileSync(
+    '.github/workflows/release-owned-files.yml',
+    'utf8'
+  );
+  assert.match(stub, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\]/u);
+  assert.ok(
+    stub.includes('uses: ./.github/workflows/_release-owned-files.yml')
+  );
 });

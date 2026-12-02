@@ -70,7 +70,7 @@ Bodies contain **Bitwarden secret ids** (`df8b447a-…`): vault identifiers, not
 
 A **body** is `.github/workflows/_<name>.yml`, triggered only by `on: workflow_call`. A **stub** is `.github/workflows/<name>.yml` in the calling repo: it carries the real trigger and only `uses:` the body.
 
-This repo's stubs carry the same filenames and call by local path (`./.github/workflows/_<name>.yml`), so a broken body fails here first. Self-stubs exist for `_ci-check`, `_ci-gradle` (`gradle-smoke.yml` over `fixtures/gradle`), `_codeql`, `_fast-forward-queue`, `_promotion-pr`, `_queue-branch`, `_release-please` and `_skills-update`. Every other body first runs in a calling repo.
+This repo's stubs carry the same filenames and call by local path (`./.github/workflows/_<name>.yml`), so a broken body fails here first. Self-stubs exist for `_ci-check`, `_ci-gradle` (`gradle-smoke.yml` over `fixtures/gradle`), `_codeql`, `_fast-forward-queue`, `_promotion-pr`, `_queue-branch`, `_release-owned-files`, `_release-please` and `_skills-update`. Every other body first runs in a calling repo.
 
 Rules at the boundary:
 
@@ -88,8 +88,8 @@ The queue bodies derive the integration branch differently: `_queue-branch.yml` 
 ## CI
 
 - CI is **bodies-as-jobs** the caller composes ([ADR-0004](docs/99.adr/0004-compose-ci-from-bodies-that-are-jobs.md)). Inputs state what a body cannot know (which PHP versions), never which parts to skip.
-- CI bodies: `_ci-check`, `_ci-node`, `_ci-laravel`, `_ci-go`, `_ci-rust`, `_ci-gradle`, `_ci-tofu`, `_ci-e2e`, `_ci-lighthouse`, `_coverage`; around them `_verified` / `_record-verified` (tree-hash markers) and `_detect-changes` / `_record-area-fingerprints`.
-- `_ci-check.yml` runs one job with one step per task and runs every task before failing ([ADR-0007](docs/99.adr/0007-run-the-gate-as-one-job-with-a-step-per-check.md)). The tasks come from the repo's `check` script: split on `&&`, bare `pnpm <task>` calls expanded recursively, a task with arguments left unexpanded. It hands out **no credential** — a check needing a token stays a job beside the caller.
+- CI bodies: `_ci-check`, `_ci-node`, `_ci-laravel`, `_ci-go`, `_ci-rust`, `_ci-gradle`, `_ci-tofu`, `_ci-e2e`, `_ci-lighthouse`, `_coverage`, `_release-owned-files` (refuses `dev` edits to what release-please writes; override label `release-please: override`); around them `_verified` / `_record-verified` (tree-hash markers) and `_detect-changes` / `_record-area-fingerprints`.
+- `_ci-check.yml` runs one job with one step per task and runs every task before failing ([ADR-0007](docs/99.adr/0007-run-the-gate-as-one-job-with-a-step-per-check.md)). The tasks come from the repo's `check` script: split on `&&`, bare `pnpm <task>` calls expanded recursively. A nested script is split only when every part is such a call, else it runs whole as one task; a gate script with any other part fails with `::error::` naming each one. It hands out **no credential** — a check needing a token stays a job beside the caller.
 - `_detect-changes.yml`'s fingerprint job carries **no `permissions:` block** on purpose: a block is validated at startup for every caller.
 - `_ci-lighthouse.yml` audits one page per runner; that isolation is the method, not an input.
 - Each reporter keeps its own PR comment thread — `coverage-report`, `lighthouse` ([ADR-0008](docs/99.adr/0008-give-each-reporter-its-own-comment-thread.md)).
@@ -98,7 +98,8 @@ The queue bodies derive the integration branch differently: `_queue-branch.yml` 
 
 ## Required checks are `<caller-job> / Gate`
 
-- Every CI body ends in `Gate`: `needs:` every other job, `if: always()`, fails on `failure` or `cancelled`. Branch protection names only `Gate` checks — never a matrix-named job.
+- Every CI body ends in `Gate`: `needs:` every other job, `if: ${{ !cancelled() }}`, fails on `failure` or `cancelled`. Branch protection names only `Gate` checks — never a matrix-named job.
+- **`!cancelled()`, not `always()`**: under `always()` the `Gate` still runs while concurrency cancels the run around it and turns a superseded run into a red required check. This way it is cancelled with its run, the superseding run reports under the same name, and a job cancelled on its own (a timeout) still fails it.
 - `skipped` passes. `_ci-check.yml`'s and `_codeql.yml`'s `Gate` are skipped, not green, when their job was skipped on a draft.
 - `_ci-check`, `_ci-rust` and `_ci-gradle` accept `gate: false` for a caller that aggregates every job itself ([ADR-0010](docs/99.adr/0010-allow-callers-to-own-the-aggregate-gate.md)).
 

@@ -1,0 +1,727 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Release-owned files (reusable)
+
+# Reusable body for every repo that releases with release-please and integrates
+# on `dev` — Node, Rust, Go, PHP alike. The caller carries the `pull_request`
+# trigger, with `labeled` and `unlabeled` among its types; see README →
+# Releases for the stub. Require `<caller-job> / Gate`.
+#
+# WHY THIS EXISTS. release-please writes the version, the manifest and the
+# changelog on `main` only, and promotion runs one way, `dev` → `main`. As long
+# as `dev` never touches those files, a promotion cannot conflict on them: after
+# each promotion `dev` is an ancestor of `main` and identical to the merge base
+# for every one of them. The first `dev`-side edit to the version line or the
+# top of the changelog breaks that, and the conflict surfaces in a later
+# promotion PR, far from the change that caused it. Prose warnings in AGENTS.md
+# did not hold; this check does.
+#
+# THE FILE LIST IS DERIVED FROM THE RELEASE-PLEASE SETUP, not configured
+# (ADR-0001). Read from the BASE branch's `release-please-config.json`, so a
+# pull request cannot drop its own check by editing the config:
+#
+#   - the manifest itself;
+#   - each package's changelog — `changelog-path`, default `CHANGELOG.md`
+#     (`NEWS.md` for r, `CHANGES.md` for go-yoshi, `docs/history.md` for
+#     dotnet-yoshi), unless `skip-changelog`;
+#   - the version files its `release-type` writes — as the strategies of
+#     release-please v17.6.0, the one the pinned release-please-action
+#     bundles, write them — and only the version where the file holds more,
+#     so an ordinary dependency update still passes:
+#       node    package.json "version"; package-lock.json and
+#               npm-shrinkwrap.json "version" and packages[""].version;
+#               samples/package.json's dependency on the package;
+#               changelog.json at the root
+#       expo    as node, plus app.json's expo version, iOS buildNumber and
+#               Android versionCode
+#       rust    the [package] version of Cargo.toml and of every workspace
+#               member's manifest, the version of a dependency on one of
+#               those crates where it has a `path` (a registry dependency is
+#               never rewritten), and their own entries in Cargo.lock
+#       python  pyproject.toml project.version / tool.poetry.version, the
+#               version in setup.cfg and setup.py, __version__ in the
+#               package's __init__.py and in every version.py;
+#               changelog.json at the root
+#       go      `const Version` in the configured `version-file`
+#       go-yoshi  `const Version` in internal/version.go
+#       php     composer.json "version", and VERSION
+#       php-yoshi  every VERSION, every composer.json "version" and "replace"
+#       ruby    the version in `version-file`, default
+#               lib/<component>/version.rb; the gem's Gemfile.lock entry
+#       ruby-yoshi  the same version file
+#       helm    Chart.yaml's top-level version
+#       dart    pubspec.yaml's version
+#       elixir  mix.exs's @version or version:
+#       bazel   the module version in `version-file`, default MODULE.bazel
+#       r       DESCRIPTION's Version
+#       sfdx    sfdx-project.json's default package versionNumber
+#       dotnet-yoshi  the component's version in the root apis/apis.json
+#       ocaml   every opam file's version, dune-project's, and the "version"
+#               of every JSON file that has one
+#       terraform-module  the version in every README.md, versions.tf and
+#               metadata.yaml
+#       krm-blueprint  the cnrm blueprint version of every attributed yaml
+#       maven   every pom.xml's project version (its parent's where it has
+#               none) and marker lines
+#       java-yoshi and its variants  versions.txt and every
+#               `x-version-update` line in pom.xml, build.gradle and
+#               dependencies.properties (mono-repo: also README.md and
+#               Version.java)
+#       simple  `version-file`, default version.txt   whole file
+#     TOML is compared as parsed values, so a spacing or quoting change
+#     passes; a TOML file this check cannot parse compares whole. Left out:
+#     java-yoshi-mono-repo's librarian.yaml, php-yoshi's client entry file
+#     (`const VERSION`), and a plugin's writes (node-workspace,
+#     cargo-workspace, maven-workspace) beyond what the strategy writes;
+#   - every `extra-files` entry, as release-please updates it: the
+#     `x-release-please-*` marker lines of a generic file (the
+#     `x-release-please-released-*` ones of java included), plus the
+#     top-level "version" of a `.json` one or the `jsonpath` of a `json`
+#     entry. A yaml/toml/xml/pom file is owned whole — conservative, and the
+#     label below covers the rare deliberate edit.
+#
+# Paths follow release-please: relative to the package, or to the repo root
+# with a leading `/`. A repo without a config passes.
+#
+# ADDING A MISSING FILE PASSES — that is how release-please is onboarded on
+# `dev`. Modifying or deleting an existing one fails, unless the pull request
+# carries the `release-please: override` label, which keeps a deliberate
+# exception visible on the PR instead of hiding it in a ruleset bypass. This
+# body only reads labels, so the label has to exist in the calling repo:
+# `gh label create 'release-please: override'`, which the failure repeats.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: >-
+          Runner label for this body's jobs. THE ONE THING A BODY CANNOT DERIVE:
+          nothing in a repository states which fleet it belongs to, and the three
+          repos that run on Blacksmith chose that deliberately rather than
+          inheriting it. Default keeps every other caller on GitHub-hosted.
+        required: false
+        type: string
+        default: ubuntu-latest
+      config-file:
+        description: Path to the release-please config — the same value `_release-please.yml` takes.
+        required: false
+        type: string
+        default: release-please-config.json
+      manifest-file:
+        description: Path to the release-please manifest — the same value `_release-please.yml` takes.
+        required: false
+        type: string
+        default: .release-please-manifest.json
+
+# THE GROUP CARRIES THIS BODY'S NAME: in a called workflow `github.workflow` is
+# the CALLER's name, so a bare group would cancel a sibling body the same
+# caller invokes. Cancelling in progress is right here — adding the label
+# starts a new run that supersedes the red one.
+concurrency:
+  group: ${{ github.workflow }}-release-owned-files-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Release-owned files
+    # ONLY PULL REQUESTS INTO THE INTEGRATION BRANCH. Release PRs and the
+    # promotion PR target `main` (or `stage`) and are exactly where these files
+    # are meant to change. The integration branch is `dev` wherever it exists —
+    # the rule `_fast-forward-queue.yml` resolves — and a repo without one has
+    # no branch to guard. A pull request into `dev` proves the branch exists,
+    # so no lookup is needed. Not skipped on drafts: the check is cheap, and an
+    # early red is the point.
+    if: github.event.pull_request.base.ref == 'dev'
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    steps:
+      # The merge commit, and its first parent — the base branch's tip. Diffing
+      # the two is the change the merge would make, without the history a
+      # merge-base computation needs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # Node of our own choosing, not whatever the runner image ships: the
+      # callers include Rust and Go repos, and Blacksmith's image is not
+      # GitHub's.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      # THE LABEL IS READ OFF THE EVENT, so the caller's trigger must list
+      # `labeled` and `unlabeled`: a re-run replays the payload it started with.
+      - name: Refuse edits to release-please-owned files
+        env:
+          CONFIG_FILE: ${{ inputs.config-file }}
+          MANIFEST_FILE: ${{ inputs.manifest-file }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const path = require("node:path").posix;
+
+            const OVERRIDE = "release-please: override";
+            const Q = String.fromCharCode(39);
+            const BASE = "HEAD^1";
+            const HEAD = "HEAD";
+            const { CONFIG_FILE, MANIFEST_FILE } = process.env;
+
+            const git = (...args) =>
+              execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });
+            const show = (ref, file) => {
+              try {
+                return git("show", `${ref}:${file}`);
+              } catch {
+                return null;
+              }
+            };
+            // Workflow commands end at a newline, and a property at `:` or `,`.
+            const data = (text) => String(text).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+            const property = (text) => data(text).replace(/:/g, "%3A").replace(/,/g, "%2C");
+
+            const configText = show(BASE, CONFIG_FILE);
+            if (configText === null) {
+              console.log(`No ${CONFIG_FILE} on the base branch: release-please owns no file here.`);
+              process.exit(0);
+            }
+            let config;
+            try {
+              config = JSON.parse(configText);
+            } catch (error) {
+              console.log(`::error file=${property(CONFIG_FILE)}::${data(`${CONFIG_FILE} on the base branch is not valid JSON, so the files release-please owns cannot be derived: ${error.message}`)}`);
+              process.exit(1);
+            }
+
+            // release-please resolves a file against its package, or against
+            // the root when it starts with `/`.
+            const resolve = (pkg, file) =>
+              file.startsWith("/") || pkg === "." || pkg === "" ? path.normalize(file.replace(/^\/+/, "")) : path.join(pkg, file);
+
+            // What release-please writes in a file, as text to compare across
+            // the two commits. Unparseable JSON compares whole.
+            const json = (...keys) => (text) => {
+              try {
+                return JSON.stringify(keys.map((key) => key.reduce((value, step) => value?.[step], JSON.parse(text))));
+              } catch {
+                return text;
+              }
+            };
+            // A TOML reader for what the release-please strategies read and
+            // write: tables, arrays of tables, bare/quoted/dotted keys, strings,
+            // arrays and inline tables; any other value is kept as its text.
+            // No dependency to install here, so it is written out; whatever it
+            // cannot read throws, and the file then compares whole.
+            const toml = (source) => {
+              const text = source.replace(/^\uFEFF/, "");
+              const root = Object.create(null);
+              let at = 0;
+              const fail = () => {
+                throw new Error(`unsupported TOML at offset ${at}`);
+              };
+              const blank = () => {
+                while (text[at] === " " || text[at] === "\t") at++;
+              };
+              const space = () => {
+                for (;;) {
+                  blank();
+                  if (text[at] === "#") while (at < text.length && text[at] !== "\n") at++;
+                  if (text[at] !== "\n" && text[at] !== "\r") return;
+                  at++;
+                }
+              };
+              const string = () => {
+                const quote = text[at];
+                const fence = quote.repeat(3);
+                if (text.startsWith(fence, at)) {
+                  const end = text.indexOf(fence, at + 3);
+                  if (end < 0) fail();
+                  const raw = text.slice(at + 3, end);
+                  at = end + 3;
+                  while (text[at] === quote) at++;
+                  return raw;
+                }
+                let end = at + 1;
+                while (end < text.length && text[end] !== quote && text[end] !== "\n") end += quote === "\"" && text[end] === "\\" ? 2 : 1;
+                if (text[end] !== quote) fail();
+                const raw = text.slice(at + 1, end);
+                at = end + 1;
+                if (quote === Q) return raw;
+                try {
+                  return JSON.parse(`"${raw}"`);
+                } catch {
+                  return raw;
+                }
+              };
+              const key = () => {
+                const keys = [];
+                for (;;) {
+                  blank();
+                  if (text[at] === "\"" || text[at] === Q) keys.push(string());
+                  else {
+                    const bare = /[A-Za-z0-9_-]+/y;
+                    bare.lastIndex = at;
+                    const match = bare.exec(text);
+                    if (!match) fail();
+                    keys.push(match[0]);
+                    at = bare.lastIndex;
+                  }
+                  blank();
+                  if (text[at] !== ".") return keys;
+                  at++;
+                }
+              };
+              const table = (parent, name) => {
+                if (!Object.hasOwn(parent, name)) parent[name] = Object.create(null);
+                const value = parent[name];
+                const current = Array.isArray(value) ? value[value.length - 1] : value;
+                if (current === null || typeof current !== "object") fail();
+                return current;
+              };
+              const assign = (target, keys, value) => {
+                const last = keys.pop();
+                for (const name of keys) target = table(target, name);
+                target[last] = value;
+              };
+              const value = () => {
+                if (text[at] === "\"" || text[at] === Q) return string();
+                if (text[at] === "[") {
+                  at++;
+                  const list = [];
+                  for (;;) {
+                    space();
+                    if (text[at] === "]") break;
+                    list.push(value());
+                    space();
+                    if (text[at] === ",") at++;
+                    else if (text[at] !== "]") fail();
+                  }
+                  at++;
+                  return list;
+                }
+                if (text[at] === "{") {
+                  at++;
+                  const inline = Object.create(null);
+                  for (;;) {
+                    space();
+                    if (text[at] === "}") break;
+                    keyValue(inline);
+                    space();
+                    if (text[at] === ",") at++;
+                    else if (text[at] !== "}") fail();
+                  }
+                  at++;
+                  return inline;
+                }
+                const scalar = /[^\s,\]}#]+(?: (?=[0-9]{2}:)[^\s,\]}#]+)?/y;
+                scalar.lastIndex = at;
+                const match = scalar.exec(text);
+                if (!match) fail();
+                at = scalar.lastIndex;
+                return match[0];
+              };
+              const keyValue = (target) => {
+                const keys = key();
+                if (text[at] !== "=") fail();
+                at++;
+                blank();
+                assign(target, keys, value());
+              };
+              let current = root;
+              for (;;) {
+                space();
+                if (at >= text.length) return root;
+                if (text[at] === "[") {
+                  const many = text[at + 1] === "[";
+                  at += many ? 2 : 1;
+                  const keys = key();
+                  if (!text.startsWith(many ? "]]" : "]", at)) fail();
+                  at += many ? 2 : 1;
+                  const last = keys.pop();
+                  let parent = root;
+                  for (const name of keys) parent = table(parent, name);
+                  if (many) {
+                    if (!Object.hasOwn(parent, last)) parent[last] = [];
+                    if (!Array.isArray(parent[last])) fail();
+                    current = Object.create(null);
+                    parent[last].push(current);
+                  } else current = table(parent, last);
+                } else keyValue(current);
+                blank();
+                if (text[at] === "#") while (at < text.length && text[at] !== "\n") at++;
+                if (at < text.length && text[at] !== "\n" && text[at] !== "\r") fail();
+              }
+            };
+            const valueAt = (tree, keys) =>
+              keys.reduce((value, step) => (value !== null && typeof value === "object" && Object.hasOwn(value, step) ? value[step] : undefined), tree);
+            const parse = (text) => {
+              try {
+                return text === null ? null : toml(text);
+              } catch {
+                return undefined;
+              }
+            };
+            // The parsed values `pick` reads, so a spacing or quoting change
+            // passes and a changed value fails. Unreadable TOML compares whole.
+            const tomlPart = (pick) => (text) => {
+              const tree = parse(text);
+              return tree ? JSON.stringify(pick(tree) ?? null) : text;
+            };
+            // What a release-please regex updater rewrites: its first match,
+            // or every match where it replaces them all (a `g` pattern).
+            const firstMatch = (pattern, group = 1) => (text) => JSON.stringify(text.match(pattern)?.[group] ?? null);
+            const allMatches = (pattern) => (text) => JSON.stringify(text.match(pattern) ?? []);
+            // The values `pick` reads out of a JSON file; unparseable compares whole.
+            const jsonWith = (pick) => (text) => {
+              try {
+                return JSON.stringify(pick(JSON.parse(text)) ?? null);
+              } catch {
+                return text;
+              }
+            };
+            // A top-level YAML scalar, unquoted — what a YAML updater sets.
+            // An indented key (the version of a dependency) is not top-level.
+            const yamlTop = (key) => (text) => {
+              const match = text.match(new RegExp(`^${key}:[ \\t]*(.*?)[ \\t]*(?:#.*)?$`, "m"));
+              return JSON.stringify(match ? match[1].replace(/^(["\x27])(.*)\1$/, "$2") : null);
+            };
+            // A pom.xml: the project version, or its parent version where it
+            // has none — the PomXml updater. Comments and CDATA are dropped.
+            const pomVersion = (text) => {
+              const source = text.replace(/<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>/g, "");
+              const stack = [];
+              const found = {};
+              const tag = /<(\/?)([A-Za-z_][\w:.-]*)[^>]*?(\/?)>/g;
+              let start = 0;
+              for (let match; (match = tag.exec(source)); ) {
+                const [, closing, name, empty] = match;
+                if (closing) {
+                  const where = stack.join("/");
+                  if (where === "project/version" || where === "project/parent/version") found[where] = source.slice(start, match.index).trim();
+                  stack.pop();
+                } else if (!empty) {
+                  stack.push(name.split(":").pop());
+                  start = tag.lastIndex;
+                }
+              }
+              return JSON.stringify(found["project/version"] ?? found["project/parent/version"] ?? null);
+            };
+            // The lines a marker updater rewrites: those carrying an inline
+            // marker, and every line of a start/end block.
+            const markerLines = (inline, start, end) => (text) => {
+              const found = [];
+              let block = false;
+              for (const line of text.split("\n")) {
+                if (start.test(line)) block = true;
+                if (block || inline.test(line)) found.push(line);
+                if (end.test(line)) block = false;
+              }
+              return found.join("\n");
+            };
+            // The Generic updater, with the JavaReleased markers java and maven add.
+            const markers = markerLines(
+              /x-release-please-(released-)?(major|minor|patch|version-date|version|date)/,
+              /x-release-please-(released-)?start-(major|minor|patch|version-date|version|date)/,
+              /x-release-please-(released-)?end/,
+            );
+            // JavaUpdate, the updater of the java-yoshi strategies.
+            const versionUpdates = markerLines(
+              /\{x-version-update:[\w-]+:(current|released)\}/,
+              /\{x-version-update-start:[\w-]+:(current|released)\}/,
+              /\{x-version-update-end\}/,
+            );
+            const both = (...parts) => (text) => parts.map((part) => part(text)).join("\n--\n");
+            const whole = (text) => text;
+            // Only a plain `$.a.b` path is followed; anything richer compares whole.
+            const jsonPath = (expression) =>
+              /^\$(\.[A-Za-z_$][\w$-]*)+$/.test(expression ?? "") ? json(expression.split(".").slice(1)) : whole;
+
+            const owned = [];
+            const own = (file, part, what, why) => {
+              const rule = { file, part, what, why };
+              owned.push(rule);
+              return rule;
+            };
+
+            own(path.normalize(MANIFEST_FILE), whole, "the manifest", "release-please records every released version there");
+
+            // What each strategy of release-please v17.6.0 (the one the pinned
+            // release-please-action bundles) writes besides the changelog.
+            // Names and members are read off the base branch, as release-please
+            // reads them off its target branch.
+            const SEMVER = "([0-9]+\\.[0-9]+\\.[0-9]+(?:-\\w+)?)";
+            const RUBY = "((\\d+).(\\d)+.(\\d+)(.\\w+.*)?)";
+            const QUOTE = "[\"\\x27]";
+            const DEPENDENCY_KINDS = ["dependencies", "dev-dependencies", "build-dependencies"];
+            // A crate manifest: its own [package] version, and the version of a
+            // dependency on a crate this release bumps, wherever it sits — but
+            // only one with a `path`: the CargoToml updater skips a registry
+            // dependency, so updating one is an ordinary dependency update.
+            const cargoManifest = (names) =>
+              tomlPart((tree) => {
+                const byPath = (dependency) => dependency !== null && typeof dependency === "object" && valueAt(dependency, ["path"]) !== undefined;
+                const dependencies = (scope, prefix) =>
+                  DEPENDENCY_KINDS.flatMap((kind) =>
+                    names
+                      .filter((name) => byPath(valueAt(scope, [kind, name])))
+                      .map((name) => [...prefix, kind, name, valueAt(scope, [kind, name, "version"]) ?? null]),
+                  );
+                const targets = valueAt(tree, ["target"]);
+                return [
+                  valueAt(tree, ["package", "version"]) ?? null,
+                  ...dependencies(tree, []),
+                  ...(targets && typeof targets === "object" ? Object.keys(targets).flatMap((target) => dependencies(targets[target], ["target", target])) : []),
+                ];
+              });
+            // Cargo.lock: only the entries of the crates this release bumps.
+            const cargoLock = (names) =>
+              tomlPart((tree) => {
+                const entries = valueAt(tree, ["package"]);
+                return (Array.isArray(entries) ? entries : []).filter((entry) => names.includes(valueAt(entry, ["name"]))).map((entry) => [valueAt(entry, ["name"]), valueAt(entry, ["version"]) ?? null]);
+              });
+
+            const defaults = { ...config };
+            delete defaults.packages;
+            for (const [pkg, settings] of Object.entries(config.packages ?? {})) {
+              const options = { ...defaults, ...settings };
+              const type = options["release-type"] ?? "node";
+              const label = `package "${pkg}" (release-type ${type})`;
+              const skipChangelog = options["skip-changelog"] === true;
+              const component = options.component || options["package-name"] || "";
+
+              // r writes its changelog even under skip-changelog.
+              const changelog = { r: "NEWS.md", "go-yoshi": "CHANGES.md", "dotnet-yoshi": "docs/history.md" }[type] ?? "CHANGELOG.md";
+              if (!skipChangelog || type === "r")
+                own(resolve(pkg, options["changelog-path"] || changelog), whole, "the changelog", `release-please writes the changelog of ${label} on every release`);
+
+              const why = `release-please writes the version of ${label} on every release`;
+              const version = (file, part, what) => own(resolve(pkg, file), part, what, why);
+              // Files a strategy finds by name anywhere under the package, as
+              // release-please searches its target branch; `holds` narrows it
+              // to the files whose base content the strategy updates.
+              const directory = resolve(pkg, ".");
+              const search = (found, part, what, holds) => {
+                own(directory, part, what, why).test = (file) => {
+                  const inside = directory === "." ? file : file.startsWith(`${directory}/`) ? file.slice(directory.length + 1) : null;
+                  return inside !== null && found(inside, path.basename(inside)) && (!holds || holds(show(BASE, file) ?? ""));
+                };
+              };
+              const goVersion = firstMatch(new RegExp(`const Version = "${SEMVER}"`));
+              // The machine-readable changelog sits at the repo root, whatever the package.
+              const changelogJson = () =>
+                !skipChangelog && own("changelog.json", whole, "the machine-readable changelog", `release-please writes the changelog of ${label} on every release`);
+              if (type === "node" || type === "expo") {
+                version("package.json", json(["version"]), "the \"version\" field");
+                for (const lock of ["package-lock.json", "npm-shrinkwrap.json"]) version(lock, json(["version"], ["packages", "", "version"]), "the \"version\" field");
+                let name = options["package-name"];
+                try {
+                  name ??= JSON.parse(show(BASE, resolve(pkg, "package.json")) ?? "{}").name;
+                } catch {}
+                if (typeof name === "string" && name) version("samples/package.json", json(["dependencies", name]), `the "${name}" dependency`);
+                changelogJson();
+                if (type === "expo") version("app.json", json(["expo", "version"], ["expo", "ios", "buildNumber"], ["expo", "android", "versionCode"]), "the Expo version");
+              } else if (type === "rust") {
+                const manifest = parse(show(BASE, resolve(pkg, "Cargo.toml")));
+                if (manifest === undefined) {
+                  version("Cargo.toml", whole, "the manifest, which this check cannot parse");
+                  version("Cargo.lock", whole, "the lockfile, whose crates this check cannot name");
+                } else {
+                  const names = [];
+                  const manifests = ["Cargo.toml"];
+                  const members = valueAt(manifest, ["workspace", "members"]);
+                  if (Array.isArray(members)) {
+                    for (const member of members) {
+                      if (typeof member !== "string") continue;
+                      const file = `${member}/Cargo.toml`;
+                      const parsed = parse(show(BASE, resolve(pkg, file)));
+                      if (parsed === null) continue;
+                      if (parsed === undefined) version(file, whole, "the manifest, which this check cannot parse");
+                      else manifests.push(file);
+                      const name = valueAt(parsed, ["package", "name"]);
+                      if (typeof name === "string") names.push(name);
+                    }
+                  }
+                  const name = valueAt(manifest, ["package", "name"]);
+                  if (typeof name === "string") names.push(name);
+                  for (const file of manifests) version(file, cargoManifest(names), "the crate version");
+                  version("Cargo.lock", cargoLock(names), "the entry of a crate this release bumps");
+                }
+              } else if (type === "python") {
+                version("pyproject.toml", tomlPart((tree) => [valueAt(tree, ["project", "version"]) ?? null, valueAt(tree, ["tool", "poetry", "version"]) ?? null]), "the project version");
+                version("setup.cfg", firstMatch(new RegExp(`version ?= ?${SEMVER}`)), "the version");
+                version("setup.py", firstMatch(new RegExp(`version ?= ?${QUOTE}${SEMVER}${QUOTE}`)), "the version");
+                const python = firstMatch(new RegExp(`__version__ ?= ?${QUOTE}${SEMVER}${QUOTE}`));
+                const pyproject = parse(show(BASE, resolve(pkg, "pyproject.toml")));
+                const project = valueAt(pyproject, ["project"]) ?? valueAt(pyproject, ["tool", "poetry"]);
+                const name = project ? valueAt(project, ["name"]) : options.component || options["package-name"];
+                if (typeof name === "string" && name)
+                  for (const module of new Set([name, name.replace(/-/g, "_")]))
+                    for (const file of [`${module}/__init__.py`, `src/${module}/__init__.py`]) version(file, python, "__version__");
+                search((_, name) => name === "version.py", python, "__version__");
+                changelogJson();
+              } else if (type === "go") {
+                if (options["version-file"]) version(options["version-file"], goVersion, "the const Version");
+              } else if (type === "go-yoshi") {
+                version("internal/version.go", goVersion, "the const Version");
+              } else if (type === "php") {
+                version("composer.json", json(["version"]), "the \"version\" field");
+                version("VERSION", whole, "the version file");
+              } else if (type === "php-yoshi") {
+                search((_, name) => name === "VERSION", whole, "the version file");
+                search((_, name) => name === "composer.json", json(["version"], ["replace"]), "the \"version\" and \"replace\" fields");
+              } else if (type === "simple") {
+                version(options["version-file"] ?? "version.txt", whole, "the version file");
+              } else if (type === "ruby" || type === "ruby-yoshi") {
+                // Without a version-file or a component the strategy looks for
+                // lib//version.rb, which no repo has.
+                const file = options["version-file"] || (component && `lib/${component.replace(/-/g, "/")}/version.rb`);
+                if (file) version(file, firstMatch(new RegExp(`${QUOTE}${RUBY}${QUOTE}`)), "the VERSION");
+                if (type === "ruby" && component) {
+                  try {
+                    version("Gemfile.lock", firstMatch(new RegExp(`s*${component} \\(${RUBY}\\)`)), `the version of the "${component}" gem`);
+                  } catch {
+                    version("Gemfile.lock", whole, "the lockfile, whose gem entry this check cannot match");
+                  }
+                }
+              } else if (type === "helm") {
+                version("Chart.yaml", yamlTop("version"), "the chart version");
+              } else if (type === "dart") {
+                version("pubspec.yaml", firstMatch(/^version: (.*)$/m), "the version");
+              } else if (type === "elixir") {
+                version("mix.exs", both(firstMatch(/@version "([A-Za-z0-9_\-+.~]+)"/), firstMatch(/version: "([A-Za-z0-9_\-+.~]+)",/)), "the version");
+              } else if (type === "bazel") {
+                version(options["version-file"] || "MODULE.bazel", firstMatch(/module[\s\S]*?\([\s\S]*?version\s*=\s*(["\x27])(.*?)\1/m, 2), "the module version");
+              } else if (type === "r") {
+                version("DESCRIPTION", firstMatch(/^Version:\s*([0-9]+\.[0-9]+\.[0-9]+(?:\.[0-9]+)?)\s*$/m), "the Version");
+              } else if (type === "sfdx" || type === "salesforce") {
+                version("sfdx-project.json", jsonWith((project) => project.packageDirectories?.filter?.((entry) => entry?.default).map((entry) => entry.versionNumber)), "the default package version");
+              } else if (type === "dotnet-yoshi") {
+                // apis/apis.json sits at the root; the API is the component,
+                // by default the name of the package directory.
+                const id = component || pkg.split("/").pop();
+                own("apis/apis.json", jsonWith((data) => data.apis?.find?.((api) => api?.id === id)?.version), `the version of API "${id}"`, why);
+              } else if (type === "ocaml") {
+                const outsideEsyLock = (file) => !file.startsWith("esy.lock");
+                const hasVersion = (text) => {
+                  try {
+                    return JSON.parse(text).version !== undefined;
+                  } catch {
+                    return false;
+                  }
+                };
+                search((file) => outsideEsyLock(file) && file.endsWith(".json"), json(["version"]), "the \"version\" field", hasVersion);
+                search((file) => outsideEsyLock(file) && (file.endsWith(".opam") || file.endsWith(".opam.locked")), firstMatch(/^version: "([A-Za-z0-9_\-+.~]+)"$/m), "the version");
+                version("dune-project", firstMatch(/^\(version ([A-Za-z0-9_\-+.~]+)\)$/m), "the version");
+              } else if (type === "terraform-module") {
+                search((_, name) => name === "README.md" || name === "readme.md", firstMatch(/version = "~> ([\d]+.[\d]+)"/), "the module version");
+                search((_, name) => name === "versions.tf" || name === "versions.tf.tmpl", allMatches(/v[0-9]+\.[0-9]+\.[0-9]+(-\w+)?/g), "the module version");
+                search((_, name) => name === "metadata.yaml", allMatches(/version: [0-9]+\.[0-9]+\.[0-9]+(-\w+)?/g), "the version");
+              } else if (type === "krm-blueprint") {
+                search((file) => file.endsWith(".yaml"), allMatches(/(cnrm\/.*\/)(v[0-9]+.[0-9]+.[0-9]+)+(-w+)?/g), "the blueprint version", (text) => text.includes("cnrm.cloud.google.com/blueprint"));
+              } else if (type === "maven") {
+                search((_, name) => name === "pom.xml", both(pomVersion, markers), "the project version");
+              } else if (["java-yoshi", "java-backport", "java-bom", "java-lts", "java-yoshi-mono-repo"].includes(type)) {
+                version("versions.txt", whole, "the versions manifest");
+                const files = ["pom.xml", "build.gradle", "dependencies.properties"];
+                if (type === "java-yoshi-mono-repo") files.push("README.md", "Version.java");
+                search((_, name) => files.includes(name), versionUpdates, "the x-version-update lines");
+              }
+
+              for (const entry of options["extra-files"] ?? []) {
+                const extra = typeof entry === "string" ? { path: entry } : entry;
+                let part;
+                let what;
+                if (typeof entry === "string") {
+                  part = entry.endsWith(".json") ? both(json(["version"]), markers) : /\.(ya?ml|toml|xml)$/.test(entry) ? whole : markers;
+                  what = part === whole ? "the extra file" : "the release-please-marked version";
+                } else if (entry.type === "generic") {
+                  [part, what] = [markers, "the release-please-marked version"];
+                } else if (entry.type === "json") {
+                  part = jsonPath(entry.jsonpath);
+                  what = part === whole ? "the extra file" : `the version at ${entry.jsonpath}`;
+                } else {
+                  [part, what] = [whole, "the extra file"];
+                }
+                own(resolve(pkg, extra.path), part, what, `release-please updates it as an extra file of ${label} on every release`);
+                owned[owned.length - 1].glob = extra.glob === true;
+              }
+            }
+
+            // -z keeps every path byte-exact; --no-renames reports a rename as
+            // the delete and add it is to the file release-please writes.
+            const fields = git("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", BASE, HEAD).split("\0");
+            const changes = [];
+            for (let at = 0; at + 1 < fields.length; at += 2) changes.push({ status: fields[at][0], file: fields[at + 1] });
+
+            const matches = (rule, file) => (rule.test ? rule.test(file) : rule.glob ? path.matchesGlob(file, rule.file) : file === rule.file);
+            const findings = new Map();
+            for (const { status, file } of changes) {
+              if (status === "A") continue;
+              for (const rule of owned) {
+                if (!matches(rule, file) || findings.has(file)) continue;
+                if (status === "D") {
+                  findings.set(file, `${file} was deleted, but ${rule.why}.`);
+                } else {
+                  const before = show(BASE, file);
+                  const after = show(HEAD, file);
+                  if (before === null || after === null || rule.part(before) !== rule.part(after))
+                    findings.set(file, `${file}: ${rule.what} was modified, but ${rule.why}.`);
+                }
+              }
+            }
+
+            if (findings.size === 0) {
+              console.log(`No release-please-owned file changed (${owned.length} owned).`);
+              process.exit(0);
+            }
+
+            let labels = [];
+            try {
+              labels = JSON.parse(process.env.LABELS || "[]") ?? [];
+            } catch {}
+            const overridden = labels.includes(OVERRIDE);
+            for (const [file, finding] of findings) {
+              const message = overridden
+                ? `${finding} Allowed by the "${OVERRIDE}" label.`
+                : `${finding} Edited here it conflicts with the next promotion into main, where release-please writes it. Revert the edit, or add the "${OVERRIDE}" label if it is deliberate — this check only reads labels, so create it in this repository first if it is missing: gh label create ${Q}${OVERRIDE}${Q}`;
+              console.log(`::${overridden ? "warning" : "error"} file=${property(file)}::${data(message)}`);
+            }
+            process.exit(overridden ? 0 : 1);
+          '
+
+  # THE ONE CHECK BRANCH PROTECTION NAMES, as in every CI body: the required
+  # check is `<caller-job> / Gate`, whatever this body's other job is called.
+  # A pull request outside the integration branch skips `check`, and `skipped`
+  # passes — there is nothing to guard there, and the gate still answers.
+  gate:
+    name: Gate
+    needs: [check]
+    # `!cancelled()` RATHER THAN `always()`, as in every CI body. Under
+    # `always()` this job still runs while concurrency is cancelling the run
+    # around it, sees `cancelled` in the results and reports a FAILURE — and
+    # this body cancels in progress whenever the label is added or removed, so
+    # the superseded run would leave a red required check behind. This way the
+    # gate is cancelled with the run it belongs to, and the run that superseded
+    # it reports under the same name. A `check` cancelled on its own (a
+    # timeout, say) still fails the gate.
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.runner }}
+    permissions: {}
+    steps:
+      - name: Every job must have succeeded or been skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in
+              success | skipped) ;;
+              *)
+                echo "::error::A job in this reusable workflow ended as '$result'."
+                exit 1
+                ;;
+            esac
+          done
