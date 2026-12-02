@@ -1375,3 +1375,328 @@ test("a release deletes only the released PR's own branch, never by prefix", () 
   assert.equal(failed.status, 0, failed.log);
   assert.match(failed.log, /::warning::Could not delete/);
 });
+
+// A base commit and a head commit on top of it, the shape `_release-owned-files.yml`
+// sees once the pull request's merge commit is checked out: HEAD^1 is the base
+// branch, HEAD the change. `null` in `head` deletes the file.
+type Tree = Record<string, string | null>;
+function ownedFiles(base: Tree, head: Tree, labels: string[] = []) {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-owned-'));
+  const write = (files: Tree) => {
+    for (const [path, content] of Object.entries(files)) {
+      if (content === null) rmSync(join(root, path));
+      else {
+        mkdirSync(join(root, path, '..'), { recursive: true });
+        writeFileSync(join(root, path), content);
+      }
+    }
+    git(root, 'add', '-A');
+    git(
+      root,
+      '-c',
+      'user.name=t',
+      '-c',
+      'user.email=t@t',
+      'commit',
+      '-q',
+      '--allow-empty',
+      '-m',
+      'commit'
+    );
+  };
+  try {
+    git(root, 'init', '-q');
+    write(base);
+    write(head);
+    const run = spawnSync(
+      'bash',
+      [
+        '-c',
+        script(
+          'Refuse edits to release-please-owned files',
+          '_release-owned-files.yml'
+        )
+      ],
+      {
+        cwd: root,
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          CONFIG_FILE: 'release-please-config.json',
+          MANIFEST_FILE: '.release-please-manifest.json',
+          LABELS: JSON.stringify(labels)
+        },
+        encoding: 'utf8'
+      }
+    );
+    return { status: run.status, log: run.stdout + run.stderr };
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const RELEASE_CONFIG = JSON.stringify({
+  'release-type': 'node',
+  packages: {
+    '.': {},
+    'crates/x': { 'release-type': 'rust', 'changelog-path': 'HISTORY.md' },
+    'tools/y': { 'release-type': 'simple' },
+    'go/z': { 'release-type': 'go', 'skip-changelog': true },
+    'lib/p': { 'release-type': 'php' },
+    'tools/e': {
+      'release-type': 'go',
+      'extra-files': [
+        'src/version.ts',
+        'chart.json',
+        { type: 'json', path: '/meta.json', jsonpath: '$.release.version' },
+        { type: 'toml', path: 'x.toml', jsonpath: '$.version' }
+      ]
+    }
+  }
+});
+
+const RELEASE_BASE: Tree = {
+  'release-please-config.json': RELEASE_CONFIG,
+  '.release-please-manifest.json': '{".": "1.0.0"}\n',
+  'CHANGELOG.md': '# Changelog\n',
+  'package.json': '{"name": "a", "version": "1.0.0", "dependencies": {}}\n',
+  'crates/x/HISTORY.md': '# History\n',
+  'crates/x/CHANGELOG.md': '# Not the configured changelog\n',
+  'crates/x/Cargo.toml':
+    '[package]\nname = "x"\nversion = "1.0.0"\n\n[dependencies]\nserde = "1.0.0"\n',
+  'tools/y/version.txt': '1.0.0\n',
+  'tools/y/CHANGELOG.md': '# Changelog\n',
+  'go/z/CHANGELOG.md': '# Not written: skip-changelog\n',
+  'lib/p/composer.json': '{"name": "p/p", "version": "1.0.0"}\n',
+  'tools/e/src/version.ts':
+    'export const version = "1.0.0"; // x-release-please-version\nexport const name = "e";\n',
+  'tools/e/chart.json': '{"version": "1.0.0", "name": "e"}\n',
+  'meta.json': '{"release": {"version": "1.0.0"}, "title": "e"}\n',
+  'tools/e/x.toml': 'version = "1.0.0"\ntitle = "e"\n'
+};
+
+test('a repo without a release-please config passes whatever it changes', () => {
+  const run = ownedFiles(
+    { 'CHANGELOG.md': '# Changelog\n', 'package.json': '{"version": "1.0.0"}' },
+    { 'CHANGELOG.md': '# Edited\n', 'package.json': '{"version": "2.0.0"}' }
+  );
+  assert.equal(run.status, 0, run.log);
+  assert.doesNotMatch(run.log, /::error/);
+});
+
+test('the owned files are derived from the release-please config and manifest', () => {
+  for (const [change, owned] of [
+    [{ '.release-please-manifest.json': '{".": "1.1.0"}\n' }, true],
+    [{ 'CHANGELOG.md': '# Changelog\n\n## 1.1.0\n' }, true],
+    [{ 'crates/x/HISTORY.md': '# History\n\n## 1.1.0\n' }, true],
+    [{ 'crates/x/CHANGELOG.md': '# Edited\n' }, false],
+    [{ 'tools/y/CHANGELOG.md': '# Edited\n' }, true],
+    [{ 'go/z/CHANGELOG.md': '# Edited\n' }, false],
+    [
+      {
+        'package.json':
+          '{"name": "a", "version": "1.1.0", "dependencies": {}}\n'
+      },
+      true
+    ],
+    [
+      {
+        'package.json':
+          '{"name": "a", "version": "1.0.0", "dependencies": {"b": "1"}}\n'
+      },
+      false
+    ],
+    [
+      {
+        'crates/x/Cargo.toml':
+          '[package]\nname = "x"\nversion = "1.1.0"\n\n[dependencies]\nserde = "1.0.0"\n'
+      },
+      true
+    ],
+    [
+      {
+        'crates/x/Cargo.toml':
+          '[package]\nname = "x"\nversion = "1.0.0"\n\n[dependencies]\nserde = "1.1.0"\n'
+      },
+      false
+    ],
+    [{ 'tools/y/version.txt': '1.1.0\n' }, true],
+    [{ 'lib/p/composer.json': '{"name": "p/p", "version": "1.1.0"}\n' }, true],
+    [
+      { 'lib/p/composer.json': '{"name": "p/renamed", "version": "1.0.0"}\n' },
+      false
+    ],
+    [
+      {
+        'tools/e/src/version.ts':
+          'export const version = "1.1.0"; // x-release-please-version\nexport const name = "e";\n'
+      },
+      true
+    ],
+    [
+      {
+        'tools/e/src/version.ts':
+          'export const version = "1.0.0"; // x-release-please-version\nexport const name = "f";\n'
+      },
+      false
+    ],
+    [{ 'tools/e/chart.json': '{"version": "1.1.0", "name": "e"}\n' }, true],
+    [{ 'tools/e/chart.json': '{"version": "1.0.0", "name": "f"}\n' }, false],
+    [
+      { 'meta.json': '{"release": {"version": "1.1.0"}, "title": "e"}\n' },
+      true
+    ],
+    [
+      { 'meta.json': '{"release": {"version": "1.0.0"}, "title": "f"}\n' },
+      false
+    ],
+    [{ 'tools/e/x.toml': 'version = "1.0.0"\ntitle = "f"\n' }, true]
+  ] as [Tree, boolean][]) {
+    const [path] = Object.keys(change);
+    const run = ownedFiles(RELEASE_BASE, change);
+    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
+    if (owned)
+      assert.ok(
+        run.log.includes(`::error file=${path}::`),
+        `${path}: ${run.log}`
+      );
+    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
+  }
+});
+
+test('adding a missing owned file passes, deleting an existing one fails', () => {
+  const { 'CHANGELOG.md': _, ...withoutChangelog } = RELEASE_BASE;
+  const added = ownedFiles(withoutChangelog, {
+    'CHANGELOG.md': '# Changelog\n'
+  });
+  assert.equal(added.status, 0, added.log);
+
+  const onboarded = ownedFiles(
+    { 'package.json': '{"version": "0.0.0"}\n' },
+    {
+      'release-please-config.json': RELEASE_CONFIG,
+      '.release-please-manifest.json': '{".": "0.0.0"}\n',
+      'CHANGELOG.md': '# Changelog\n'
+    }
+  );
+  assert.equal(onboarded.status, 0, onboarded.log);
+
+  for (const path of [
+    '.release-please-manifest.json',
+    'CHANGELOG.md',
+    'tools/y/version.txt'
+  ]) {
+    const deleted = ownedFiles(RELEASE_BASE, { [path]: null });
+    assert.equal(deleted.status, 1, `${path}: ${deleted.log}`);
+    assert.ok(deleted.log.includes(`::error file=${path}::`), deleted.log);
+    assert.match(deleted.log, /deleted/u);
+  }
+});
+
+test("the base branch's config decides, so a pull request cannot drop its own check", () => {
+  const run = ownedFiles(RELEASE_BASE, {
+    'release-please-config.json': null,
+    'CHANGELOG.md': '# Edited\n'
+  });
+  assert.equal(run.status, 1, run.log);
+  assert.ok(run.log.includes('::error file=CHANGELOG.md::'), run.log);
+});
+
+test('the failure names the file and why release-please owns it; the label overrides it visibly', () => {
+  const change = {
+    'CHANGELOG.md': '# Edited\n',
+    'package.json': '{"name": "a", "version": "9.9.9", "dependencies": {}}\n'
+  };
+  const refused = ownedFiles(RELEASE_BASE, change);
+  assert.equal(refused.status, 1, refused.log);
+  const lines = refused.log.split('\n');
+  const changelog = lines.find((line) =>
+    line.startsWith('::error file=CHANGELOG.md::')
+  );
+  const version = lines.find((line) =>
+    line.startsWith('::error file=package.json::')
+  );
+  assert.ok(changelog && version, refused.log);
+  assert.match(changelog, /changelog/iu);
+  assert.match(version, /"version"/u);
+  for (const line of [changelog, version]) {
+    assert.match(line, /release-please/u);
+    assert.match(line, /release-please: override/u);
+  }
+
+  const overridden = ownedFiles(RELEASE_BASE, change, [
+    'feature',
+    'release-please: override'
+  ]);
+  assert.equal(overridden.status, 0, overridden.log);
+  assert.doesNotMatch(overridden.log, /::error/);
+  assert.ok(
+    overridden.log.includes('::warning file=CHANGELOG.md::'),
+    overridden.log
+  );
+  assert.ok(
+    overridden.log.includes('::warning file=package.json::'),
+    overridden.log
+  );
+
+  const unrelated = ownedFiles(RELEASE_BASE, change, ['override']);
+  assert.equal(unrelated.status, 1, unrelated.log);
+});
+
+test('owned files are checked only on pull requests into the integration branch, behind a Gate', () => {
+  const body = readFileSync(
+    '.github/workflows/_release-owned-files.yml',
+    'utf8'
+  );
+  assert.match(body, /^on:\n  workflow_call:\n/mu);
+  const condition = (job: string) => {
+    const match = body
+      .split(`\n  ${job}:\n`)[1]
+      ?.match(/^    if: (.+)$/mu)?.[1];
+    assert.ok(match, `Missing if: on ${job}`);
+    return match;
+  };
+  const check = condition('check');
+  for (const [event, base, runs] of [
+    ['pull_request', 'dev', true],
+    ['pull_request', 'main', false],
+    ['pull_request', 'stage', false],
+    ['push', undefined, false]
+  ] as const) {
+    const github = {
+      event_name: event,
+      event: base ? { pull_request: { base: { ref: base } } } : {}
+    };
+    assert.equal(evaluate(check, { github }), runs, `${event} into ${base}`);
+  }
+
+  const gate = body.split('\n  gate:\n')[1]!;
+  assert.match(gate, /^    name: Gate$/mu);
+  assert.ok(gate.includes('needs: [check]'));
+  assert.ok(evaluate(condition('gate'), { 'cancelled()': false }));
+  assert.ok(!evaluate(condition('gate'), { 'cancelled()': true }));
+  const command = gate
+    .split('        run: |\n')[1]!
+    .split('\n')
+    .filter((line) => line.startsWith('          '))
+    .map((line) => line.slice(10))
+    .join('\n');
+  for (const result of ['success', 'skipped', 'failure', 'cancelled']) {
+    const run = spawnSync('bash', ['-c', command], {
+      env: { ...process.env, RESULTS: result },
+      encoding: 'utf8'
+    });
+    assert.equal(run.status, ['success', 'skipped'].includes(result) ? 0 : 1);
+  }
+
+  // The label is read off the event, so adding or removing it must start a
+  // fresh run — a re-run replays the old payload.
+  const stub = readFileSync(
+    '.github/workflows/release-owned-files.yml',
+    'utf8'
+  );
+  assert.match(stub, /types: \[[^\]]*\blabeled\b[^\]]*\bunlabeled\b[^\]]*\]/u);
+  assert.ok(
+    stub.includes('uses: ./.github/workflows/_release-owned-files.yml')
+  );
+});

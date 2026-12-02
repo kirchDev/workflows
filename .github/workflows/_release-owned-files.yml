@@ -1,0 +1,309 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Release-owned files (reusable)
+
+# Reusable body for every repo that releases with release-please and integrates
+# on `dev` — Node, Rust, Go, PHP alike. The caller carries the `pull_request`
+# trigger, with `labeled` and `unlabeled` among its types; see README →
+# Releases for the stub. Require `<caller-job> / Gate`.
+#
+# WHY THIS EXISTS. release-please writes the version, the manifest and the
+# changelog on `main` only, and promotion runs one way, `dev` → `main`. As long
+# as `dev` never touches those files, a promotion cannot conflict on them: after
+# each promotion `dev` is an ancestor of `main` and identical to the merge base
+# for every one of them. The first `dev`-side edit to the version line or the
+# top of the changelog breaks that, and the conflict surfaces in a later
+# promotion PR, far from the change that caused it. Prose warnings in AGENTS.md
+# did not hold; this check does.
+#
+# THE FILE LIST IS DERIVED FROM THE RELEASE-PLEASE SETUP, not configured
+# (ADR-0001). Read from the BASE branch's `release-please-config.json`, so a
+# pull request cannot drop its own check by editing the config:
+#
+#   - the manifest itself;
+#   - each package's changelog — `changelog-path`, default `CHANGELOG.md`,
+#     unless `skip-changelog`;
+#   - the version its `release-type` owns, and only the version where the file
+#     holds more:
+#       node    package.json and package-lock.json   "version"
+#       rust    Cargo.toml                            [package] / [workspace.package] version
+#       php     composer.json "version", and VERSION
+#       simple  `version-file`, default version.txt   whole file
+#     A type not listed here (go among them) owns no version file;
+#   - every `extra-files` entry, as release-please updates it: the
+#     `x-release-please-*` marker lines of a generic file, plus the top-level
+#     "version" of a `.json` one or the `jsonpath` of a `json` entry. A
+#     yaml/toml/xml/pom file is owned whole — conservative, and the label
+#     below covers the rare deliberate edit.
+#
+# Paths follow release-please: relative to the package, or to the repo root
+# with a leading `/`. A repo without a config passes.
+#
+# ADDING A MISSING FILE PASSES — that is how release-please is onboarded on
+# `dev`. Modifying or deleting an existing one fails, unless the pull request
+# carries the `release-please: override` label, which keeps a deliberate
+# exception visible on the PR instead of hiding it in a ruleset bypass. The
+# label has to exist in the calling repo.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: >-
+          Runner label for this body's jobs. THE ONE THING A BODY CANNOT DERIVE:
+          nothing in a repository states which fleet it belongs to, and the three
+          repos that run on Blacksmith chose that deliberately rather than
+          inheriting it. Default keeps every other caller on GitHub-hosted.
+        required: false
+        type: string
+        default: ubuntu-latest
+      config-file:
+        description: Path to the release-please config — the same value `_release-please.yml` takes.
+        required: false
+        type: string
+        default: release-please-config.json
+      manifest-file:
+        description: Path to the release-please manifest — the same value `_release-please.yml` takes.
+        required: false
+        type: string
+        default: .release-please-manifest.json
+
+# THE GROUP CARRIES THIS BODY'S NAME: in a called workflow `github.workflow` is
+# the CALLER's name, so a bare group would cancel a sibling body the same
+# caller invokes. Cancelling in progress is right here — adding the label
+# starts a new run that supersedes the red one.
+concurrency:
+  group: ${{ github.workflow }}-release-owned-files-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    name: Release-owned files
+    # ONLY PULL REQUESTS INTO THE INTEGRATION BRANCH. Release PRs and the
+    # promotion PR target `main` (or `stage`) and are exactly where these files
+    # are meant to change. The integration branch is `dev` wherever it exists —
+    # the rule `_fast-forward-queue.yml` resolves — and a repo without one has
+    # no branch to guard. A pull request into `dev` proves the branch exists,
+    # so no lookup is needed. Not skipped on drafts: the check is cheap, and an
+    # early red is the point.
+    if: github.event.pull_request.base.ref == 'dev'
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    steps:
+      # The merge commit, and its first parent — the base branch's tip. Diffing
+      # the two is the change the merge would make, without the history a
+      # merge-base computation needs.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+
+      # Node of our own choosing, not whatever the runner image ships: the
+      # callers include Rust and Go repos, and Blacksmith's image is not
+      # GitHub's.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24'
+
+      # THE LABEL IS READ OFF THE EVENT, so the caller's trigger must list
+      # `labeled` and `unlabeled`: a re-run replays the payload it started with.
+      - name: Refuse edits to release-please-owned files
+        env:
+          CONFIG_FILE: ${{ inputs.config-file }}
+          MANIFEST_FILE: ${{ inputs.manifest-file }}
+          LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+        run: |
+          set -euo pipefail
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const path = require("node:path").posix;
+
+            const OVERRIDE = "release-please: override";
+            const BASE = "HEAD^1";
+            const HEAD = "HEAD";
+            const { CONFIG_FILE, MANIFEST_FILE } = process.env;
+
+            const git = (...args) =>
+              execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });
+            const show = (ref, file) => {
+              try {
+                return git("show", `${ref}:${file}`);
+              } catch {
+                return null;
+              }
+            };
+            // Workflow commands end at a newline, and a property at `:` or `,`.
+            const data = (text) => String(text).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+            const property = (text) => data(text).replace(/:/g, "%3A").replace(/,/g, "%2C");
+
+            const configText = show(BASE, CONFIG_FILE);
+            if (configText === null) {
+              console.log(`No ${CONFIG_FILE} on the base branch: release-please owns no file here.`);
+              process.exit(0);
+            }
+            let config;
+            try {
+              config = JSON.parse(configText);
+            } catch (error) {
+              console.log(`::error file=${property(CONFIG_FILE)}::${data(`${CONFIG_FILE} on the base branch is not valid JSON, so the files release-please owns cannot be derived: ${error.message}`)}`);
+              process.exit(1);
+            }
+
+            // release-please resolves a file against its package, or against
+            // the root when it starts with `/`.
+            const resolve = (pkg, file) =>
+              file.startsWith("/") || pkg === "." || pkg === "" ? path.normalize(file.replace(/^\/+/, "")) : path.join(pkg, file);
+
+            // What release-please writes in a file, as text to compare across
+            // the two commits. Unparseable JSON compares whole.
+            const json = (...keys) => (text) => {
+              try {
+                return JSON.stringify(keys.map((key) => key.reduce((value, step) => value?.[step], JSON.parse(text))));
+              } catch {
+                return text;
+              }
+            };
+            const tomlKey = (tables, key) => (text) => {
+              let table = "";
+              const found = [];
+              for (const line of text.split("\n")) {
+                const header = line.match(/^\s*\[([^\[\]]+)\]\s*(#.*)?$/);
+                if (header) table = header[1].trim();
+                else if (tables.includes(table) && new RegExp(`^\\s*${key}\\s*[=.]`).test(line)) found.push(`${table}: ${line.trim()}`);
+              }
+              return found.join("\n");
+            };
+            const markers = (text) => {
+              const found = [];
+              let block = false;
+              for (const line of text.split("\n")) {
+                if (/x-release-please-start-(major|minor|patch|version-date|version|date)/.test(line)) block = true;
+                if (block || /x-release-please-(major|minor|patch|version-date|version|date)/.test(line)) found.push(line);
+                if (/x-release-please-end/.test(line)) block = false;
+              }
+              return found.join("\n");
+            };
+            const both = (...parts) => (text) => parts.map((part) => part(text)).join("\n--\n");
+            const whole = (text) => text;
+            // Only a plain `$.a.b` path is followed; anything richer compares whole.
+            const jsonPath = (expression) =>
+              /^\$(\.[A-Za-z_$][\w$-]*)+$/.test(expression ?? "") ? json(expression.split(".").slice(1)) : whole;
+
+            const owned = [];
+            const own = (file, part, what, why) => owned.push({ file, part, what, why });
+
+            own(path.normalize(MANIFEST_FILE), whole, "the manifest", "release-please records every released version there");
+
+            const defaults = { ...config };
+            delete defaults.packages;
+            for (const [pkg, settings] of Object.entries(config.packages ?? {})) {
+              const options = { ...defaults, ...settings };
+              const type = options["release-type"] ?? "node";
+              const label = `package "${pkg}" (release-type ${type})`;
+
+              if (options["skip-changelog"] !== true)
+                own(resolve(pkg, options["changelog-path"] ?? "CHANGELOG.md"), whole, "the changelog", `release-please writes the changelog of ${label} on every release`);
+
+              const version = (file, part, what) => own(resolve(pkg, file), part, what, `release-please writes the version of ${label} on every release`);
+              if (type === "node") {
+                version("package.json", json(["version"]), "the \"version\" field");
+                version("package-lock.json", json(["version"], ["packages", "", "version"]), "the \"version\" field");
+              } else if (type === "rust") {
+                version("Cargo.toml", tomlKey(["package", "workspace.package"], "version"), "the [package] version");
+              } else if (type === "php") {
+                version("composer.json", json(["version"]), "the \"version\" field");
+                version("VERSION", whole, "the version file");
+              } else if (type === "simple") {
+                version(options["version-file"] ?? "version.txt", whole, "the version file");
+              }
+
+              for (const entry of options["extra-files"] ?? []) {
+                const extra = typeof entry === "string" ? { path: entry } : entry;
+                let part;
+                let what;
+                if (typeof entry === "string") {
+                  part = entry.endsWith(".json") ? both(json(["version"]), markers) : /\.(ya?ml|toml|xml)$/.test(entry) ? whole : markers;
+                  what = part === whole ? "the extra file" : "the release-please-marked version";
+                } else if (entry.type === "generic") {
+                  [part, what] = [markers, "the release-please-marked version"];
+                } else if (entry.type === "json") {
+                  part = jsonPath(entry.jsonpath);
+                  what = part === whole ? "the extra file" : `the version at ${entry.jsonpath}`;
+                } else {
+                  [part, what] = [whole, "the extra file"];
+                }
+                own(resolve(pkg, extra.path), part, what, `release-please updates it as an extra file of ${label} on every release`);
+                owned[owned.length - 1].glob = extra.glob === true;
+              }
+            }
+
+            // -z keeps every path byte-exact; --no-renames reports a rename as
+            // the delete and add it is to the file release-please writes.
+            const fields = git("diff", "--name-status", "-z", "--no-renames", "--no-ext-diff", BASE, HEAD).split("\0");
+            const changes = [];
+            for (let at = 0; at + 1 < fields.length; at += 2) changes.push({ status: fields[at][0], file: fields[at + 1] });
+
+            const matches = (rule, file) => (rule.glob ? path.matchesGlob(file, rule.file) : file === rule.file);
+            const findings = new Map();
+            for (const { status, file } of changes) {
+              if (status === "A") continue;
+              for (const rule of owned) {
+                if (!matches(rule, file) || findings.has(file)) continue;
+                if (status === "D") {
+                  findings.set(file, `${file} was deleted, but ${rule.why}.`);
+                } else {
+                  const before = show(BASE, file);
+                  const after = show(HEAD, file);
+                  if (before === null || after === null || rule.part(before) !== rule.part(after))
+                    findings.set(file, `${file}: ${rule.what} was modified, but ${rule.why}.`);
+                }
+              }
+            }
+
+            if (findings.size === 0) {
+              console.log(`No release-please-owned file changed (${owned.length} owned).`);
+              process.exit(0);
+            }
+
+            let labels = [];
+            try {
+              labels = JSON.parse(process.env.LABELS || "[]") ?? [];
+            } catch {}
+            const overridden = labels.includes(OVERRIDE);
+            for (const [file, finding] of findings) {
+              const message = overridden
+                ? `${finding} Allowed by the "${OVERRIDE}" label.`
+                : `${finding} Edited here it conflicts with the next promotion into main, where release-please writes it. Revert the edit, or add the "${OVERRIDE}" label if it is deliberate.`;
+              console.log(`::${overridden ? "warning" : "error"} file=${property(file)}::${data(message)}`);
+            }
+            process.exit(overridden ? 0 : 1);
+          '
+
+  # THE ONE CHECK BRANCH PROTECTION NAMES, as in every CI body: the required
+  # check is `<caller-job> / Gate`, whatever this body's other job is called.
+  # A pull request outside the integration branch skips `check`, and `skipped`
+  # passes — there is nothing to guard there, and the gate still answers.
+  # `!cancelled()` rather than `always()`: a run superseded by the label's new
+  # run is cancelled with its gate instead of reporting a red one.
+  gate:
+    name: Gate
+    needs: [check]
+    if: ${{ !cancelled() }}
+    runs-on: ${{ inputs.runner }}
+    permissions: {}
+    steps:
+      - name: Every job must have succeeded or been skipped
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          set -euo pipefail
+          echo "Job results: $RESULTS"
+          for result in $RESULTS; do
+            case "$result" in
+              success | skipped) ;;
+              *)
+                echo "::error::A job in this reusable workflow ended as '$result'."
+                exit 1
+                ;;
+            esac
+          done

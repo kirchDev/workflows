@@ -56,10 +56,10 @@ Then delete the body that used to live in that file. Nothing else moves. List `s
 
 A **body** is prefixed with `_` and runs only via `workflow_call`. Anything without the prefix is an ordinary workflow — including this repo's own stubs.
 
-26 bodies in six groups: **branch flow** (`_promotion-pr.yml`, `_queue-branch.yml`, `_fast-forward-queue.yml`), **releasing** (`_release-please.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`), **deploying** (`_deploy-forge.yml`, `_deploy-wrangler.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
+27 bodies in six groups: **branch flow** (`_promotion-pr.yml`, `_queue-branch.yml`, `_fast-forward-queue.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`), **deploying** (`_deploy-forge.yml`, `_deploy-wrangler.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
 
 <details>
-<summary>All 26 bodies, and why <code>ci.yml</code> is not one of them</summary>
+<summary>All 27 bodies, and why <code>ci.yml</code> is not one of them</summary>
 
 | Body                      | What it does                                            | Status      |
 | :------------------------ | :------------------------------------------------------ | :---------- |
@@ -68,6 +68,7 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 | `_fast-forward-queue.yml` | Lands the queue onto the integration branch             | ✅ reusable |
 | `_codeql.yml`             | CodeQL analysis                                         | ✅ reusable |
 | `_release-please.yml`     | Release PRs and tags                                    | ✅ reusable |
+| `_release-owned-files.yml` | Refuses `dev` edits to what release-please writes on `main` | ✅ reusable |
 | `_publish-npm.yml`        | npm publish — stable from the tag, prerelease from a branch | ✅ reusable |
 | `_publish-goreleaser.yml` | Signed Terraform provider artifacts                     | ✅ reusable |
 | `_deploy-forge.yml`       | Laravel Forge deployment, with a `validate-secrets` job  | ✅ reusable |
@@ -234,6 +235,22 @@ jobs:
 >     secrets:
 >       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 > ```
+
+**What release-please writes on `main` stays off `dev`.** A `dev`-side edit to the version or the top of the changelog conflicts in a later promotion PR, far from the change that caused it. `_release-owned-files.yml` fails a pull request into `dev` that modifies or deletes such a file; adding a missing one passes, so onboarding release-please on `dev` still works. The file list is derived from the base branch's `release-please-config.json` and manifest — the manifest, each package's changelog, the version its `release-type` owns (only the `"version"` field of `package.json`, only `[package] version` of `Cargo.toml`) and every `extra-files` entry. A repo without a config passes.
+
+```yaml
+on:
+  pull_request:
+    branches: [main, dev] # into main the check skips and Gate still reports
+    types: [opened, synchronize, reopened, labeled, unlabeled]
+
+jobs:
+  release-owned-files:
+    name: Release-owned files
+    uses: kirchDev/workflows/.github/workflows/_release-owned-files.yml@<sha> # v0.x.y
+```
+
+Require `Release-owned files / Gate`. A deliberate exception carries the **`release-please: override`** label, which keeps it visible on the pull request instead of in a ruleset bypass — create the label in the calling repo, and keep `labeled`/`unlabeled` in the trigger, because the label is read off the event.
 
 <details>
 <summary>Which publish body a repo composes on, and the prerelease fix</summary>
