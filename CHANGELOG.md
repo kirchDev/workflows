@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.4](https://github.com/kirchDev/workflows/compare/v0.19.3...v0.19.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* **release-please:** delete only the released PR's branch, not every release-please branch ([#102](https://github.com/kirchDev/workflows/issues/102)) ([1bf612c](https://github.com/kirchDev/workflows/commit/1bf612c01a1d902d09825098496aa32e63e61f8c))
+
 ## [0.19.3](https://github.com/kirchDev/workflows/compare/v0.19.2...v0.19.3) (2026-11-26)
 
 
