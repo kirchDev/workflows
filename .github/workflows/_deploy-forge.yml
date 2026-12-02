@@ -3,8 +3,8 @@
 name: Deploy Forge (reusable)
 
 # The Laravel Forge deployment procedure, written once. `kirchDev/app` calls it
-# three times (`ci.yml` for dev and stage, `release-please.yml` for production)
-# and `discord-presence-bot` a fourth time from its own `release-please.yml`.
+# three times (`ci.yml` for dev and stage, `release.yml` for production)
+# and `discord-presence-bot` a fourth time from its own `release.yml`.
 #
 # NOT A NEW BODY — a lift. `app` already carried this as a repo-local
 # `workflow_call` workflow; it moves here unchanged apart from three things:

@@ -40,7 +40,7 @@ A body runs in **every** calling repo. Before changing one, ask what a repo on a
 
 ## Releases
 
-- release-please (`release-please-config.json`, `.release-please-manifest.json`, `release-please.yml` on `main`) cuts the tags callers pin, so a release here is never cosmetic. Only `feat`/`fix` cut one.
+- release-please (`release-please-config.json`, `.release-please-manifest.json`, `release.yml` on `main`) cuts the tags callers pin, so a release here is never cosmetic. Only `feat`/`fix` cut one.
 - `release-type: node` bumps a private, never-published `package.json`. `simple` would be defensible too; switching after callers pinned tags is not.
 - `_release-please.yml`'s `major-alias` (moving `v<major>`) is **off by default**: only this repo and `coverage-report` have tag-pinning consumers, and for the Terraform providers a non-semver `v1` tag is a hazard in the Registry.
 

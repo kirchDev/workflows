@@ -3,7 +3,7 @@
 name: Deploy Wrangler (reusable)
 
 # The Cloudflare Workers deployment procedure, written once. `linear-github-sync`
-# calls it from `release-please.yml`, gated on that body's `release-created`
+# calls it from `release.yml`, gated on that body's `release-created`
 # output or on a manual dispatch.
 #
 # Written from the one copy that exists rather than reconciled from several, so
