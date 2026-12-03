@@ -25,7 +25,7 @@ The canonical workflows used to live in [`scaffold`](https://github.com/TitusKir
 | `fast-forward-queue.yml` |    26 |        8 | 189 – 397 |
 | `ci.yml`                 |    25 |       24 | 42 – 696  |
 | `queue-branch.yml`       |    23 |        6 | 175 / 195 |
-| `release-please.yml`     |    22 |       18 | 37 – 178  |
+| `release.yml`     |    22 |       18 | 37 – 178  |
 | `dev-pr.yml`             |    20 |        2 | 38        |
 | `codeql.yml`             |    18 |       15 | 47 – 68   |
 
