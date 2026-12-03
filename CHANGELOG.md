@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.21.0](https://github.com/kirchDev/workflows/compare/v0.20.0...v0.21.0) (2026-12-03)
+
+
+### Features
+
+* **publish-npm:** publish in the caller's npm environment ([#108](https://github.com/kirchDev/workflows/issues/108)) ([c479724](https://github.com/kirchDev/workflows/commit/c479724e200b327fca0d0e356f1a95e7f05a0ed9))
+
 ## [0.20.0](https://github.com/kirchDev/workflows/compare/v0.19.4...v0.20.0) (2026-12-02)
 
 
