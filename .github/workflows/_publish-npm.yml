@@ -58,6 +58,13 @@ jobs:
     # Publishing must never run in a pull-request or workflow_run context.
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'release'
     runs-on: ${{ inputs.runner }}
+    # THE ENVIRONMENT IS WHAT THE TRUSTED PUBLISHER BINDS TO. npm checks the
+    # OIDC token's repository, workflow file and environment against the
+    # package's trusted publisher. kirchDev/infrastructure lets `npm` deploy
+    # from `main` only, so a copy of the caller's workflow on another branch
+    # gets a token npm refuses. Not an input: every caller publishes from
+    # `main`, and the environment is named the same in each of them.
+    environment: npm
     permissions:
       contents: read
       # NOT ONLY FOR PROVENANCE: every package in the estate publishes through

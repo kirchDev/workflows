@@ -228,6 +228,8 @@ jobs:
       NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 ```
 
+`_publish-npm.yml` publishes in the caller's `npm` environment, which kirchDev/infrastructure restricts to `main`. The package's trusted publisher on npmjs.com names that environment along with the caller's workflow file, so a copy of the workflow on another branch cannot publish.
+
 > [!IMPORTANT]
 > `sirargonNet` and `kirch-ostendorf` have no Bitwarden access in CI, so their callers pass the Kirch & Ostendorf Release App's PEM directly and skip `BWS_ACCESS_TOKEN`. The body then never touches Bitwarden, and fails with an error if the secret is missing or empty ([ADR-0011](docs/99.adr/0011-accept-the-release-app-pem-as-a-secret-where-bitwarden-is-absent.md)):
 >
