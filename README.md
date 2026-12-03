@@ -25,7 +25,7 @@ The canonical workflows used to live in [`scaffold`](https://github.com/TitusKir
 | `fast-forward-queue.yml` |    26 |        8 | 189 – 397 |
 | `ci.yml`                 |    25 |       24 | 42 – 696  |
 | `queue-branch.yml`       |    23 |        6 | 175 / 195 |
-| `release-please.yml`     |    22 |       18 | 37 – 178  |
+| `release.yml`     |    22 |       18 | 37 – 178  |
 | `dev-pr.yml`             |    20 |        2 | 38        |
 | `codeql.yml`             |    18 |       15 | 47 – 68   |
 
@@ -227,6 +227,8 @@ jobs:
     secrets:
       NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 ```
+
+`_publish-npm.yml` publishes in the caller's `npm` environment, which kirchDev/infrastructure restricts to `main`. The package's trusted publisher on npmjs.com names that environment along with the caller's workflow file, so a copy of the workflow on another branch cannot publish.
 
 > [!IMPORTANT]
 > `sirargonNet` and `kirch-ostendorf` have no Bitwarden access in CI, so their callers pass the Kirch & Ostendorf Release App's PEM directly and skip `BWS_ACCESS_TOKEN`. The body then never touches Bitwarden, and fails with an error if the secret is missing or empty ([ADR-0011](docs/99.adr/0011-accept-the-release-app-pem-as-a-secret-where-bitwarden-is-absent.md)):

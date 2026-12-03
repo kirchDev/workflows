@@ -2,7 +2,7 @@
 
 # Caller stub. The trigger names this repo's release branch; a repo that
 # publishes an artifact adds its own job gated on `release-created`.
-name: Release Please
+name: Release
 
 on:
   push:

@@ -549,7 +549,7 @@ jobs:
       INTEGRATION_BRANCH: ${{ needs.resolve.outputs.integration-branch }}
     steps:
       # Where Bitwarden exists the PEM is never a GitHub secret — same pattern as
-      # release-please.yml. Unlike that one this uses the purpose-built "kirchDev
+      # release.yml. Unlike that one this uses the purpose-built "kirchDev
       # Queue" App, which carries `contents: write` plus `pull_requests: write`
       # (ADR-0010 in kirchDev/infrastructure, for the `open` job above) and nothing else, and is the
       # merge-gate bypass actor on the integration branch
