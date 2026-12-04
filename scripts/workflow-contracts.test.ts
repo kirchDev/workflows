@@ -2448,3 +2448,261 @@ test('owned files are checked only on pull requests into the integration branch,
     stub.includes('uses: ./.github/workflows/_release-owned-files.yml')
   );
 });
+
+const PUBLISH_RUST = '_publish-rust-binaries.yml';
+
+function publishRustRun(
+  name: string,
+  cwd: string,
+  env: Record<string, string>
+): { status: number | null; stdout: string; stderr: string } {
+  return spawnSync('bash', ['-c', script(name, PUBLISH_RUST)], {
+    cwd,
+    env: { ...process.env, ...env },
+    encoding: 'utf8'
+  });
+}
+
+function cargoMetadata(root: string, bins: string[]): string {
+  return JSON.stringify({
+    target_directory: join(root, 'target'),
+    packages: [
+      {
+        name: 'other',
+        manifest_path: join(root, 'other', 'Cargo.toml'),
+        targets: [{ name: 'other', kind: ['bin'] }]
+      },
+      {
+        name: 'tool',
+        manifest_path: join(root, 'Cargo.toml'),
+        targets: [
+          { name: 'tool', kind: ['lib'] },
+          ...bins.map((name) => ({ name, kind: ['bin'] }))
+        ]
+      }
+    ]
+  });
+}
+
+test('the published binary is derived from the package, and only Linux musl targets pass', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-publish-rust-'));
+  const bin = join(root, 'bin');
+  mkdirSync(bin);
+  writeFileSync(join(bin, 'cargo'), '#!/bin/sh\ncat "$FAKE_METADATA"\n', {
+    mode: 0o755
+  });
+  const metadata = join(root, 'metadata.json');
+  const output = join(root, 'output');
+  const resolve = (bins: string[], binary: string, targets: string) => {
+    writeFileSync(metadata, cargoMetadata(root, bins));
+    writeFileSync(output, '');
+    const run = publishRustRun('Resolve the binary and targets', root, {
+      PATH: `${bin}:${process.env.PATH}`,
+      FAKE_METADATA: metadata,
+      GITHUB_OUTPUT: output,
+      BINARY: binary,
+      TARGETS: targets
+    });
+    return { run, output: readFileSync(output, 'utf8').trim() };
+  };
+  const both = '["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]';
+  try {
+    let result = resolve(['bumpthis'], '', both);
+    assert.equal(result.run.status, 0, result.run.stdout + result.run.stderr);
+    assert.equal(
+      result.output,
+      [
+        'binary=bumpthis',
+        'targets=x86_64-unknown-linux-musl aarch64-unknown-linux-musl',
+        `target-directory=${join(root, 'target')}`
+      ].join('\n')
+    );
+
+    result = resolve(['a', 'b'], 'b', both);
+    assert.equal(result.run.status, 0, result.run.stdout);
+    assert.match(result.output, /^binary=b$/m);
+
+    for (const [bins, binary, targets, message] of [
+      [['a', 'b'], '', both, /defines 2 bin targets \(a, b\)/],
+      [[], '', both, /defines 0 bin targets/],
+      [['a'], 'other', both, /has no bin target other/],
+      [['a'], '', '["x86_64-unknown-linux-gnu"]', /not a Linux musl target/],
+      [['a'], '', '["x86_64-unknown-linux-musl\\nEVIL=1"]', /not a Linux musl/],
+      [['a'], '', '[]', /non-empty JSON array/],
+      [['a'], '', '"x86_64-unknown-linux-musl"', /non-empty JSON array/],
+      [['a'], '', 'x86_64', /not JSON/],
+      [
+        ['a'],
+        '',
+        '["x86_64-unknown-linux-musl", "x86_64-unknown-linux-musl"]',
+        /twice/
+      ]
+    ] as [string[], string, string, RegExp][]) {
+      result = resolve(bins, binary, targets);
+      assert.equal(result.run.status, 1, `${bins} ${binary} ${targets}`);
+      assert.match(result.run.stdout, message);
+      assert.equal(result.output, '');
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a pinned toolchain is installed from its file, and none is installed without one', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-publish-rust-pin-'));
+  const bin = join(root, 'bin');
+  const crate = join(root, 'repo', 'crate');
+  mkdirSync(bin);
+  mkdirSync(crate, { recursive: true });
+  writeFileSync(join(bin, 'rustup'), '#!/bin/sh\necho "$*" >> "$CALLS"\n', {
+    mode: 0o755
+  });
+  const calls = join(root, 'calls');
+  try {
+    for (const pinned of [false, true]) {
+      writeFileSync(calls, '');
+      if (pinned)
+        writeFileSync(
+          join(root, 'repo', 'rust-toolchain.toml'),
+          '[toolchain]\nchannel = "1.91.0"\n'
+        );
+      const run = publishRustRun('Install the pinned toolchain', crate, {
+        PATH: `${bin}:${process.env.PATH}`,
+        GITHUB_WORKSPACE: join(root, 'repo'),
+        CALLS: calls
+      });
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      assert.equal(
+        readFileSync(calls, 'utf8').trim(),
+        pinned ? 'toolchain install --no-self-update' : ''
+      );
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('each target is one archive of the executable, and SHA256SUMS covers every archive', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-publish-rust-pack-'));
+  const targets = ['x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl'];
+  const dist = join(root, 'dist');
+  const pack = () =>
+    publishRustRun('Package the archives and checksums', root, {
+      BINARY: 'bumpthis',
+      TARGETS: targets.join(' '),
+      TARGET_DIRECTORY: join(root, 'target'),
+      DIST: dist,
+      SOURCE_DATE_EPOCH: '1767225600'
+    });
+  try {
+    for (const target of targets) {
+      mkdirSync(join(root, 'target', target, 'release'), { recursive: true });
+      writeFileSync(
+        join(root, 'target', target, 'release', 'bumpthis'),
+        `binary for ${target}\n`,
+        { mode: 0o700 }
+      );
+    }
+    let run = pack();
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    const sums = readFileSync(join(dist, 'SHA256SUMS'), 'utf8');
+    assert.deepEqual(
+      sums
+        .trim()
+        .split('\n')
+        .map((line) => line.split('  ')[1])
+        .toSorted(),
+      targets.map((target) => `bumpthis-${target}.tar.gz`).toSorted()
+    );
+    const check = spawnSync('sha256sum', ['-c', 'SHA256SUMS'], {
+      cwd: dist,
+      encoding: 'utf8'
+    });
+    assert.equal(check.status, 0, check.stdout + check.stderr);
+    for (const target of targets) {
+      const listing = spawnSync(
+        'tar',
+        ['-tvzf', join(dist, `bumpthis-${target}.tar.gz`)],
+        { encoding: 'utf8' }
+      );
+      assert.equal(listing.status, 0, listing.stderr);
+      const lines = listing.stdout.trim().split('\n');
+      assert.equal(lines.length, 1);
+      assert.match(lines[0], /^-rwxr-xr-x 0\/0 .* bumpthis$/);
+      const content = spawnSync(
+        'tar',
+        ['-xOzf', join(dist, `bumpthis-${target}.tar.gz`), 'bumpthis'],
+        { encoding: 'utf8' }
+      );
+      assert.equal(content.stdout, `binary for ${target}\n`);
+    }
+
+    // The same build packs to the same bytes.
+    run = pack();
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(readFileSync(join(dist, 'SHA256SUMS'), 'utf8'), sums);
+
+    rmSync(join(root, 'target', targets[1], 'release', 'bumpthis'));
+    run = pack();
+    assert.equal(run.status, 1);
+    assert.match(
+      run.stdout,
+      /aarch64-unknown-linux-musl\/release\/bumpthis was not built/
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the checksum file is uploaded last, and a release that has it is never replaced', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-publish-rust-upload-'));
+  const bin = join(root, 'bin');
+  const dist = join(root, 'dist');
+  mkdirSync(bin);
+  mkdirSync(dist);
+  for (const file of ['t-a.tar.gz', 't-b.tar.gz', 'SHA256SUMS'])
+    writeFileSync(join(dist, file), file);
+  writeFileSync(
+    join(bin, 'gh'),
+    [
+      '#!/usr/bin/env bash',
+      'echo "$*" >> "$FAKE/calls"',
+      'case "$1 $2" in',
+      '"release view") printf "%s\\n" $(cat "$FAKE/assets") ;;',
+      '"release upload") ;;',
+      '*) echo "unexpected gh call: $*" >&2; exit 2 ;;',
+      'esac',
+      ''
+    ].join('\n'),
+    { mode: 0o755 }
+  );
+  const upload = (assets: string) => {
+    writeFileSync(join(root, 'assets'), assets);
+    writeFileSync(join(root, 'calls'), '');
+    const run = publishRustRun('Upload to the release', root, {
+      PATH: `${bin}:${process.env.PATH}`,
+      FAKE: root,
+      TAG_NAME: 'v1.2.3',
+      DIST: dist,
+      GITHUB_REPOSITORY: 'o/r'
+    });
+    return { run, calls: readFileSync(join(root, 'calls'), 'utf8').trim() };
+  };
+  try {
+    for (const partial of ['', 't-a.tar.gz']) {
+      const { run, calls } = upload(partial);
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      assert.deepEqual(calls.split('\n'), [
+        'release view v1.2.3 --repo o/r --json assets --jq .assets[].name',
+        `release upload v1.2.3 --repo o/r --clobber ${dist}/t-a.tar.gz ${dist}/t-b.tar.gz`,
+        `release upload v1.2.3 --repo o/r ${dist}/SHA256SUMS`
+      ]);
+    }
+    const { run, calls } = upload('t-a.tar.gz SHA256SUMS');
+    assert.equal(run.status, 1);
+    assert.match(run.stdout, /already carries SHA256SUMS/);
+    assert.equal(calls.split('\n').length, 1);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

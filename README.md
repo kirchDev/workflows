@@ -56,10 +56,10 @@ Then delete the body that used to live in that file. Nothing else moves. List `s
 
 A **body** is prefixed with `_` and runs only via `workflow_call`. Anything without the prefix is an ordinary workflow — including this repo's own stubs.
 
-27 bodies in six groups: **branch flow** (`_promotion-pr.yml`, `_queue-branch.yml`, `_fast-forward-queue.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`), **deploying** (`_deploy-forge.yml`, `_deploy-wrangler.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
+28 bodies in six groups: **branch flow** (`_promotion-pr.yml`, `_queue-branch.yml`, `_fast-forward-queue.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`, `_publish-rust-binaries.yml`), **deploying** (`_deploy-forge.yml`, `_deploy-wrangler.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
 
 <details>
-<summary>All 27 bodies, and why <code>ci.yml</code> is not one of them</summary>
+<summary>All 28 bodies, and why <code>ci.yml</code> is not one of them</summary>
 
 | Body                      | What it does                                            | Status      |
 | :------------------------ | :------------------------------------------------------ | :---------- |
@@ -71,6 +71,7 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 | `_release-owned-files.yml` | Refuses `dev` edits to what release-please writes on `main` | ✅ reusable |
 | `_publish-npm.yml`        | npm publish — stable from the tag, prerelease from a branch | ✅ reusable |
 | `_publish-goreleaser.yml` | Signed Terraform provider artifacts                     | ✅ reusable |
+| `_publish-rust-binaries.yml` | Static Linux binaries of a Rust CLI, with SHA-256 checksums, on its release | ✅ reusable |
 | `_deploy-forge.yml`       | Laravel Forge deployment, with a `validate-secrets` job  | ✅ reusable |
 | `_deploy-wrangler.yml`    | Cloudflare Workers deployment via Wrangler               | ✅ reusable |
 | `_ci-check.yml`           | The gate 11 repos run, derived from `package.json`       | ✅ reusable |
@@ -230,6 +231,38 @@ jobs:
 
 `_publish-npm.yml` publishes in the caller's `npm` environment, which kirchDev/infrastructure restricts to `main`. The package's trusted publisher on npmjs.com names that environment along with the caller's workflow file, so a copy of the workflow on another branch cannot publish.
 
+**A Rust CLI ships prebuilt binaries** through `_publish-rust-binaries.yml`, which builds the tag and attaches the assets to the release release-please just created. It needs no secret; the job uploads with the caller's `GITHUB_TOKEN`, so the calling job grants `contents: write`:
+
+```yaml
+  binaries:
+    needs: release-please
+    if: needs.release-please.outputs.release-created == 'true'
+    permissions:
+      contents: write
+    uses: kirchDev/workflows/.github/workflows/_publish-rust-binaries.yml@<sha> # v0.x.y
+    with:
+      tag-name: ${{ needs.release-please.outputs.tag-name }}
+```
+
+| Input | Default | Meaning |
+| :--- | :--- | :--- |
+| `tag-name` | required | The tag to build, and the release that receives the assets — release-please's `tag-name` output |
+| `working-directory` | `.` | Directory of the `Cargo.toml` whose package defines the binary |
+| `binary` | derived | The bin target to publish; needed only when the package defines more than one |
+| `targets` | `["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]` | JSON array of Linux musl target triples |
+| `runner` | `ubuntu-latest` | Runner label; every target is cross-compiled on it with cargo-zigbuild |
+| `timeout-minutes` | `30` | Build timeout |
+
+The asset names are the contract consumers download by. Each target is one `<binary>-<target-triple>.tar.gz`, holding only the executable `<binary>` at the archive root, and one `SHA256SUMS` in `sha256sum -c` format covers every archive:
+
+```sh
+base=https://github.com/<owner>/<repo>/releases/download/v1.2.3
+curl -fsSLO "$base/bumpthis-aarch64-unknown-linux-musl.tar.gz"
+curl -fsSL "$base/SHA256SUMS" | sha256sum -c --ignore-missing
+```
+
+The binaries are static musl builds, so they run in any container and on any runner without a glibc floor; a crate that links a C library needs rustls or a vendored build. The build uses `--locked`, and `cargo install` from source is unaffected. `SHA256SUMS` is uploaded last, and a release that already carries it is never replaced, so a pinned checksum stays valid. Releases have to stay mutable until the job finishes — with GitHub's immutable releases on, the upload is refused.
+
 > [!IMPORTANT]
 > `sirargonNet` and `kirch-ostendorf` have no Bitwarden access in CI, so their callers pass the Kirch & Ostendorf Release App's PEM directly and skip `BWS_ACCESS_TOKEN`. The body then never touches Bitwarden, and fails with an error if the secret is missing or empty ([ADR-0011](docs/99.adr/0011-accept-the-release-app-pem-as-a-secret-where-bitwarden-is-absent.md)):
 >
@@ -268,6 +301,7 @@ Which body a repo composes on:
 | nothing | 10 | — | — |
 | npm | 4 | `_publish-npm.yml` | `tag-name`, `NPM_TOKEN` |
 | Terraform registry | 3 | `_publish-goreleaser.yml` | `tag-name`, `BWS_ACCESS_TOKEN` |
+| Rust CLI binaries on the GitHub release | 1 | `_publish-rust-binaries.yml` | `tag-name` |
 | Laravel Forge | 2 | `_deploy-forge.yml` | `forge_*`, mapped from `<PREFIX>_FORGE_*` |
 | Cloudflare Workers | 1 | `_deploy-wrangler.yml` | `BWS_ACCESS_TOKEN` |
 | `infrastructure` | 1 | own job | — |
