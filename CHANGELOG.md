@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.22.0](https://github.com/kirchDev/workflows/compare/v0.21.0...v0.22.0) (2026-12-04)
+
+
+### Features
+
+* **publish-rust-binaries:** publish static Linux binaries and SHA-256 checksums on a release ([#112](https://github.com/kirchDev/workflows/issues/112)) ([1689c88](https://github.com/kirchDev/workflows/commit/1689c88271d433414b67d578c3368e3cf4e46520))
+
 ## [0.21.0](https://github.com/kirchDev/workflows/compare/v0.20.0...v0.21.0) (2026-12-03)
 
 
