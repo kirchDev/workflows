@@ -1,0 +1,244 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Publish Rust binaries (reusable)
+
+# Reusable body for a Rust CLI that ships prebuilt binaries on its GitHub
+# release. The caller runs it after `_release-please.yml`, gated on that body's
+# `release-created` output. Written for kirchDev/bumpthis, whose GitHub Action,
+# container image and CI wrappers download a pinned binary and verify it.
+#
+# THE ASSET NAMES ARE A CONTRACT, and every consumer builds a download URL from
+# them. Each target ships as `<binary>-<rust-target-triple>.tar.gz`, holding
+# exactly one file — the executable `<binary>` at the archive root — and one
+# `SHA256SUMS` file in `sha256sum -c` format covers every archive. No version in
+# the name: the tag is already in the URL,
+#   https://github.com/<owner>/<repo>/releases/download/<tag>/<binary>-<target>.tar.gz
+# A tarball rather than a bare binary because it keeps the executable bit.
+#
+# STATIC MUSL ONLY. A glibc binary runs only where the glibc is at least as new
+# as the build runner's — not on Alpine, distroless or an older self-hosted
+# runner. A musl binary links nothing, so it runs in every container and on every
+# runner the consumers use. Every target is cross-compiled with cargo-zigbuild on
+# the ONE `runner`: a native arm64 runner would need a second runner label every
+# fleet spells differently, and Zig is also the C cross-compiler crates such as
+# ring need. Not cargo-dist: it generates a workflow of its own, which is the
+# copy this repository exists to replace.
+#
+# SHA-256 ONLY — no signature, no artifact attestation. Either would need
+# `id-token: write` (and `attestations: write`) in every caller.
+#
+# `cargo install` from source is untouched: this body only adds assets.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: >-
+          Runner label for this body's jobs. THE ONE THING A BODY CANNOT DERIVE:
+          nothing in a repository states which fleet it belongs to, and the three
+          repos that run on Blacksmith chose that deliberately rather than
+          inheriting it. Default keeps every other caller on GitHub-hosted.
+        required: false
+        type: string
+        default: ubuntu-latest
+      tag-name:
+        description: Tag to build from and whose release receives the assets, from release-please's `tag-name` output.
+        required: true
+        type: string
+      working-directory:
+        description: Directory holding the Cargo.toml of the package that defines the binary.
+        required: false
+        type: string
+        default: .
+      binary:
+        description: >-
+          The bin target to publish. Empty derives it: the package must then
+          define exactly one. Name it only for a package with several.
+        required: false
+        type: string
+        default: ''
+      targets:
+        description: >-
+          JSON array of Rust target triples to publish. Linux musl targets only —
+          see the header. The triples are part of the asset names, so removing
+          one breaks every consumer that downloads it.
+        required: false
+        type: string
+        default: '["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]'
+      timeout-minutes:
+        description: Build timeout — every target is a cold release build.
+        required: false
+        type: number
+        default: 30
+
+# THE GROUP CARRIES THIS BODY'S NAME: in a called workflow `github.workflow` is
+# the CALLER's name, so a sibling body under the same caller would share it.
+# Never cancelled — a half-uploaded release is worse than a queued one.
+concurrency:
+  group: ${{ github.workflow }}-publish-rust-binaries-${{ inputs.tag-name }}
+  cancel-in-progress: false
+
+jobs:
+  binaries:
+    name: Build and upload release binaries
+    # Publishing must never run in a pull-request or workflow_run context.
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'release'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      # The assets are uploaded onto the release release-please created.
+      contents: write
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      # NO `ref:` ON THE CHECKOUT, deliberately: the next step moves onto the
+      # validated tag. Feeding any derived value into `ref:` is what CodeQL's
+      # `actions/untrusted-checkout` flags in a `workflow_call` body, validated
+      # or not -- it cannot see the validation.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # A tag input must not be interpreted as a branch, PR ref or commit.
+      - name: Switch to the release tag
+        working-directory: ${{ github.workspace }}
+        env:
+          TAG_NAME: ${{ inputs.tag-name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/$TAG_NAME"
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" \
+            fetch --no-tags --depth=1 origin "+refs/tags/$TAG_NAME:refs/tags/$TAG_NAME"
+          git checkout --detach "refs/tags/$TAG_NAME"
+          # The archives' timestamps, so a rebuild of one tag packs the same way.
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+
+      # Only a pin file needs installing; without one the runner's default
+      # toolchain builds. rustup 1.28+ installs the file's toolchain by name.
+      - name: Install the pinned toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v rustup > /dev/null; then
+            echo '::error::rustup is missing on this runner. Add it to the image.'
+            exit 1
+          fi
+          directory="$PWD"
+          while :; do
+            if [[ -f "$directory/rust-toolchain" || -f "$directory/rust-toolchain.toml" ]]; then
+              rustup toolchain install --no-self-update
+              break
+            fi
+            if [[ "$directory" == "$GITHUB_WORKSPACE" || "$directory" == / ]]; then break; fi
+            directory=$(dirname "$directory")
+          done
+
+      # Derived, not passed: the package states its own bin targets and where
+      # cargo puts what it builds (a workspace member builds into the
+      # workspace's target directory, not its own).
+      - name: Resolve the binary and targets
+        id: resolve
+        shell: bash
+        env:
+          BINARY: ${{ inputs.binary }}
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          set -euo pipefail
+          METADATA=$(cargo metadata --no-deps --format-version 1) node -e '
+            const { appendFileSync } = require("node:fs");
+            const { resolve } = require("node:path");
+            const fail = (message) => { console.log(`::error::${message}`); process.exit(1); };
+            let targets;
+            try { targets = JSON.parse(process.env.TARGETS); } catch { fail("targets is not JSON."); }
+            if (!Array.isArray(targets) || targets.length === 0) fail("targets must be a non-empty JSON array.");
+            for (const target of targets) {
+              if (typeof target !== "string" || !/^[a-z0-9_]+-unknown-linux-musl[a-z]*$/.test(target))
+                fail(`${JSON.stringify(target)} is not a Linux musl target triple.`);
+            }
+            if (new Set(targets).size !== targets.length) fail("targets names a triple twice.");
+            const metadata = JSON.parse(process.env.METADATA);
+            const manifest = resolve("Cargo.toml");
+            const pkg = metadata.packages.find((p) => p.manifest_path === manifest);
+            if (!pkg) fail(`No package is defined by ${manifest}.`);
+            const bins = pkg.targets.filter((t) => t.kind.includes("bin")).map((t) => t.name);
+            const wanted = process.env.BINARY;
+            if (wanted && !bins.includes(wanted)) fail(`${pkg.name} has no bin target ${wanted}; it has: ${bins.join(", ") || "none"}.`);
+            if (!wanted && bins.length !== 1) fail(`${pkg.name} defines ${bins.length} bin targets (${bins.join(", ") || "none"}); name one in the binary input.`);
+            const binary = wanted || bins[0];
+            if (!/^[A-Za-z0-9_-]+$/.test(binary)) fail(`The bin target name ${binary} cannot be an asset name.`);
+            appendFileSync(process.env.GITHUB_OUTPUT,
+              `binary=${binary}\ntargets=${targets.join(" ")}\ntarget-directory=${metadata.target_directory}\n`);
+          '
+
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.15.1
+          use-cache: false
+
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-zigbuild@0.24.1
+
+      # `--locked`: the published bytes come from the committed Cargo.lock,
+      # never from whatever a resolve on release day would pick.
+      - name: Build the binaries
+        shell: bash
+        env:
+          BINARY: ${{ steps.resolve.outputs.binary }}
+          TARGETS: ${{ steps.resolve.outputs.targets }}
+        run: |
+          set -euo pipefail
+          read -r -a targets <<< "$TARGETS"
+          rustup target add "${targets[@]}"
+          for target in "${targets[@]}"; do
+            cargo zigbuild --release --locked --target "$target" --bin "$BINARY"
+          done
+
+      - name: Package the archives and checksums
+        shell: bash
+        env:
+          BINARY: ${{ steps.resolve.outputs.binary }}
+          TARGETS: ${{ steps.resolve.outputs.targets }}
+          TARGET_DIRECTORY: ${{ steps.resolve.outputs.target-directory }}
+          DIST: ${{ runner.temp }}/rust-binaries
+        run: |
+          set -euo pipefail
+          : "${SOURCE_DATE_EPOCH:?}"
+          rm -rf "$DIST"
+          mkdir -p "$DIST"
+          read -r -a targets <<< "$TARGETS"
+          for target in "${targets[@]}"; do
+            built="$TARGET_DIRECTORY/$target/release/$BINARY"
+            if [[ ! -f "$built" || ! -x "$built" ]]; then
+              echo "::error::$built was not built."
+              exit 1
+            fi
+            stage=$(mktemp -d)
+            install -m 0755 "$built" "$stage/$BINARY"
+            tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$SOURCE_DATE_EPOCH" \
+              -C "$stage" -cf - "$BINARY" | gzip -n -9 > "$DIST/$BINARY-$target.tar.gz"
+            rm -rf "$stage"
+          done
+          (cd "$DIST" && sha256sum -- *.tar.gz > SHA256SUMS)
+          cat "$DIST/SHA256SUMS"
+
+      # SHA256SUMS goes up LAST, so its presence marks a complete upload: a
+      # re-run after a partial upload replaces the archives, a re-run after a
+      # complete one refuses rather than change bytes a consumer may have pinned.
+      - name: Upload to the release
+        shell: bash
+        env:
+          TAG_NAME: ${{ inputs.tag-name }}
+          DIST: ${{ runner.temp }}/rust-binaries
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          assets=$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+          if grep -qx 'SHA256SUMS' <<< "$assets"; then
+            echo "::error::Release $TAG_NAME already carries SHA256SUMS; its binaries are published and stay as they are."
+            exit 1
+          fi
+          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$DIST"/*.tar.gz
+          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "$DIST/SHA256SUMS"
