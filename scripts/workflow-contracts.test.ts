@@ -11,11 +11,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-function script(name: string, file = '_ci-rust.yml'): string {
+function workflowStep(name: string, file: string): string {
   const step = readFileSync(`.github/workflows/${file}`, 'utf8')
     .split(`      - name: ${name}\n`)[1]
     ?.split('\n      - ')[0];
-  const body = step?.split('        run: |\n')[1];
+  assert.ok(step, `Missing step: ${name}`);
+  return step;
+}
+
+function script(name: string, file = '_ci-rust.yml'): string {
+  const body = workflowStep(name, file).split('        run: |\n')[1];
   assert.ok(body, `Missing script: ${name}`);
   return body
     .split('\n')
@@ -1302,6 +1307,23 @@ test('release outputs select the exact manifest package and preserve root output
     'Select package release outputs',
     '_release-please.yml'
   );
+  const selector = workflowStep(
+    'Select package release outputs',
+    '_release-please.yml'
+  );
+  assert.doesNotMatch(selector, /toJSON/i);
+  assert.match(
+    selector,
+    /PATH_CREATED: .*outputs\[format\('\{0\}--release_created', inputs\.package-path\)\]/
+  );
+  assert.match(
+    selector,
+    /PATH_TAG: .*outputs\[format\('\{0\}--tag_name', inputs\.package-path\)\]/
+  );
+  assert.match(
+    selector,
+    /RELEASED_PATH: .*outputs\[format\('\{0\}--path', inputs\.package-path\)\]/
+  );
   const check = (
     path: string | undefined,
     releases: Record<string, string>,
@@ -1309,13 +1331,25 @@ test('release outputs select the exact manifest package and preserve root output
     expectedTag = ''
   ) => {
     writeFileSync(output, '');
-    const run = spawnSync('bash', ['-c', command], {
+    // The runner overwrites case-insensitive output keys in emission order.
+    const outputs = new Map(
+      Object.entries(releases).map(([key, value]) => [key.toLowerCase(), value])
+    );
+    const lookup = (key: string) =>
+      outputs.get(`${path}--${key}`.toLowerCase()) ?? '';
+    const run = spawnSync('/bin/bash', ['-c', command], {
       env: {
         ...process.env,
         PACKAGE_PATH: path,
         ROOT_CREATED: releases.release_created ?? '',
         ROOT_TAG: releases.tag_name ?? '',
-        PACKAGE_OUTPUTS: JSON.stringify(releases),
+        PATH: dir, // The selector uses only shell builtins.
+        PATH_CREATED:
+          releases.releases_created === 'true'
+            ? lookup('release_created')
+            : 'false',
+        PATH_TAG: lookup('tag_name'),
+        RELEASED_PATH: lookup('path'),
         GITHUB_OUTPUT: output
       },
       encoding: 'utf8'
@@ -1335,6 +1369,20 @@ test('release outputs select the exact manifest package and preserve root output
     }
     check('crates/cli', cli, 'true', 'cli-v2.1.0-beta.3');
     check('crates/cli', sibling, 'false');
+    check('crates/CLI', cli, 'false');
+    const upper = {
+      'crates/CLI--path': 'crates/CLI',
+      'crates/CLI--tag_name': 'upper-v1.0.0',
+      'crates/CLI--release_created': 'true'
+    };
+    check('crates/cli', { ...cli, ...upper }, 'false');
+    check('crates/CLI', { ...cli, ...upper }, 'true', 'upper-v1.0.0');
+    check(
+      'crates/cli',
+      { ...cli, ...sibling, 'crates/cli-extra--body': 'x'.repeat(256 * 1024) },
+      'true',
+      'cli-v2.1.0-beta.3'
+    );
     check('crates/cli', { ...sibling, ...cli }, 'true', 'cli-v2.1.0-beta.3');
     check(
       'crates/cli-extra',
@@ -1355,7 +1403,7 @@ test('release outputs select the exact manifest package and preserve root output
     );
     check(
       'crates/cli',
-      { ...root, 'crates/cli--release_created': 'false' },
+      { ...cli, 'crates/cli--release_created': 'false' },
       'false'
     );
   } finally {
@@ -1364,6 +1412,20 @@ test('release outputs select the exact manifest package and preserve root output
 });
 
 test("a release deletes only the released PR's own branch, never by prefix", () => {
+  const probe = workflowStep(
+    'Check whether release outputs fit branch cleanup',
+    '_release-please.yml'
+  );
+  const cleanup = workflowStep(
+    "Delete the released PR's branch",
+    '_release-please.yml'
+  );
+  assert.match(probe, /^        continue-on-error: true$/m);
+  assert.match(cleanup, /^        continue-on-error: true$/m);
+  assert.match(
+    cleanup,
+    /OUTPUTS: .*steps\.cleanup-input\.outcome == 'success' && toJSON\(steps\.release\.outputs\)/
+  );
   const fake = [
     '#!/usr/bin/env bash',
     'set -euo pipefail',

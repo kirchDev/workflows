@@ -240,6 +240,8 @@ For a monorepo, set `package-path` on the **release-please job** to the exact pa
 
 When `crates/cli` releases, `release-created` is the string `'true'` and `tag-name` is its exact tag, even if siblings release alongside it. When only siblings release or nothing releases, the outputs are `'false'` and an empty tag. Omitting `package-path`, passing an empty string, or setting it to `.` forwards the original root outputs. The input selects the outputs a publishing job reads. Release-please still processes the full manifest.
 
+Use manifest paths that are distinct ignoring case. If `crates/cli` and `crates/CLI` release together, GitHub Actions keeps only the last package's values under their shared output keys. Selecting the overwritten package returns `'false'` and an empty tag so its publisher skips the other package's release.
+
 **A Rust CLI ships prebuilt binaries** through `_publish-rust-binaries.yml`, which builds the tag and attaches the assets to the release release-please just created. It needs no secret; the job uploads with the caller's `GITHUB_TOKEN`, so the calling job grants `contents: write`:
 
 ```yaml
