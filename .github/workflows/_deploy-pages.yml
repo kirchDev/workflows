@@ -1,0 +1,155 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+
+name: Deploy Pages (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      tag-name:
+        description: Release-please's tag-name output on a default-branch push. On a published release, defaults to and must match the event tag.
+        type: string
+      build-command:
+        description: Trusted shell command that builds the static site from the checkout root.
+        required: true
+        type: string
+      artifact-path:
+        description: Directory of generated public files, relative to the checkout root.
+        required: true
+        type: string
+      runner:
+        description: Linux runner label for both jobs.
+        type: string
+        default: ubuntu-latest
+
+# Each calling repository has one Pages site, even when two releases overlap.
+concurrency:
+  group: deploy-pages
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  build:
+    name: Build Pages site
+    if: >-
+      (github.event_name == 'push' && !github.event.deleted && github.ref_type == 'branch' &&
+       github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'release' && github.event.action == 'published' && github.ref_type == 'tag')
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      contents: read
+    outputs:
+      artifact-name: ${{ steps.site.outputs.artifact-name }}
+    steps:
+      - name: Check out the verified release tag
+        shell: bash
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_TAG: ${{ inputs.tag-name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
+              tag=$INPUT_TAG
+              ;;
+            release)
+              [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" && "${INPUT_TAG:-$RELEASE_TAG}" == "$RELEASE_TAG" ]]
+              tag=$RELEASE_TAG
+              ;;
+            *) exit 1 ;;
+          esac
+          git check-ref-format "refs/tags/$tag"
+          # Start with a fresh Git database and worktree on reused runners too.
+          [[ "$PWD" == "${GITHUB_WORKSPACE:?}" && "$PWD" != / ]]
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          fetch() {
+            GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+              git fetch --no-tags "$@"
+          }
+          fetch --depth=1 origin "refs/tags/$tag:refs/tags/$tag"
+          commit=$(git rev-parse --verify "refs/tags/$tag^{commit}")
+          if [[ "$commit" != "$GITHUB_SHA" ]]; then
+            # Only a delayed default-branch push may build an earlier tag.
+            [[ "$GITHUB_EVENT_NAME" == push ]]
+            fetch --filter=tree:0 origin "$GITHUB_SHA"
+            git merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          fi
+          unset GH_TOKEN auth
+          GIT_LFS_SKIP_SMUDGE=1 git checkout --detach "$commit"
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Install the repository Rust toolchain and targets
+        if: hashFiles('rust-toolchain.toml') != ''
+        run: rustup toolchain install --no-self-update
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build the site
+        env:
+          BUILD_COMMAND: ${{ inputs.build-command }}
+        run: |
+          bash -e -o pipefail -c "$BUILD_COMMAND"
+
+      - name: Validate the Pages artifact
+        id: site
+        shell: bash
+        env:
+          ARTIFACT_PATH: ${{ inputs.artifact-path }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$ARTIFACT_PATH" || "$ARTIFACT_PATH" == /* || "$ARTIFACT_PATH" =~ [[:cntrl:]] || "$ARTIFACT_PATH" =~ (^|/)\.[^/] ]]; then
+            echo '::error::artifact-path must be a relative directory without hidden or parent components'
+            exit 1
+          fi
+          workspace=$(realpath -e -- "$GITHUB_WORKSPACE")
+          site=$(realpath -e -- "$workspace/$ARTIFACT_PATH")
+          if [[ ! -d "$site" || "$site" != "$workspace/"* || "$site" != "$(realpath -ms -- "$workspace/$ARTIFACT_PATH")" ]]; then
+            echo '::error::artifact-path must resolve to a directory below the checkout without symlinks'
+            exit 1
+          fi
+
+          # upload-pages-artifact dereferences links. Only directories and
+          # single-link regular files may enter its archiver.
+          invalid=$(find "$site" ! -type d ! \( -type f -links 1 \) -printf x -quit)
+          visible=$(find "$site" -name '.*' -prune -o -type f -printf x -quit)
+          if [[ -n "$invalid" || -z "$visible" ]]; then
+            echo '::error::Pages needs public files and cannot include links or special files'
+            exit 1
+          fi
+          echo "path=$site" >> "$GITHUB_OUTPUT"
+          # A deploy-only retry still selects the successful build's artifact.
+          echo "artifact-name=github-pages-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          name: ${{ steps.site.outputs.artifact-name }}
+          path: ${{ steps.site.outputs.path }}
+
+  deploy:
+    name: Deploy Pages site
+    needs: build
+    runs-on: ${{ inputs.runner }}
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: ${{ needs.build.outputs.artifact-name }}

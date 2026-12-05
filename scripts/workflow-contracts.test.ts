@@ -1,10 +1,13 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  existsSync,
+  linkSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -545,15 +548,15 @@ test('draft pull requests skip CodeQL and leave both gates skipped, not green', 
   assert.match(stub, /types: \[[^\]]*ready_for_review[^\]]*\]/u);
 });
 
-// Evaluates the subset of the Actions expression language a job `if:` here
-// uses — `||`, `&&`, `!`, parentheses, `==`/`!=`, string and boolean literals,
+// Evaluates the subset of the Actions expression language these workflows
+// use — `||`, `&&`, `!`, parentheses, `==`/`!=`, string and boolean literals,
 // context paths and `cancelled()` — with its documented loose equality: values
 // of different types compare as numbers (null and false are 0, true is 1), and
 // strings compare case-insensitively.
 function evaluate(
   expression: string,
   context: Record<string, unknown>
-): boolean {
+): unknown {
   const source = expression.replace(/^\$\{\{\s*|\s*\}\}$/gu, '');
   const tokens =
     source.match(/\|\||&&|[!=]=|!|\(|\)|'(?:[^']|'')*'|[\w.-]+(?:\(\))?/gu) ??
@@ -601,7 +604,7 @@ function evaluate(
     while (tokens[at] === '&&') {
       at++;
       const right = equality();
-      left = truthy(left) && truthy(right);
+      left = truthy(left) ? right : left;
     }
     return left;
   };
@@ -610,13 +613,13 @@ function evaluate(
     while (tokens[at] === '||') {
       at++;
       const right = and();
-      left = truthy(left) || truthy(right);
+      left = truthy(left) ? left : right;
     }
     return left;
   };
   const result = or();
   assert.equal(at, tokens.length, source);
-  return truthy(result);
+  return result;
 }
 
 test('a push runs the check and its gate; a draft pull request skips both', () => {
@@ -2447,6 +2450,238 @@ test('owned files are checked only on pull requests into the integration branch,
   assert.ok(
     stub.includes('uses: ./.github/workflows/_release-owned-files.yml')
   );
+});
+
+const DEPLOY_PAGES = '_deploy-pages.yml';
+
+test('Pages runs only on a default-branch push or a published release tag and isolates deploy permissions', () => {
+  const workflow = readFileSync(`.github/workflows/${DEPLOY_PAGES}`, 'utf8');
+  const [build, deploy] = workflow.split('\n  deploy:\n');
+  const condition = build.match(/^    if: >-\n((?:      [^\n]+\n)+)/mu)![1];
+  for (const [event, action, refType, refName, deleted, allowed] of [
+    ['push', '', 'branch', 'trunk', false, true],
+    ['release', 'published', 'tag', 'v1', false, true],
+    ['push', '', 'branch', 'feature', false, false],
+    ['push', '', 'tag', 'trunk', false, false],
+    ['push', '', 'branch', 'trunk', true, false],
+    ['release', 'published', 'branch', 'trunk', false, false],
+    ['release', 'created', 'tag', 'v1', false, false],
+    ['pull_request', 'opened', 'branch', '1/merge', false, false],
+    ['pull_request_target', 'opened', 'branch', 'trunk', false, false],
+    ['workflow_run', 'completed', 'branch', 'trunk', false, false],
+    ['issue_comment', 'created', 'branch', 'trunk', false, false],
+    ['workflow_dispatch', '', 'tag', 'v1', false, false]
+  ] as const) {
+    const github = {
+      event_name: event,
+      ref_type: refType,
+      ref_name: refName,
+      event: { action, deleted, repository: { default_branch: 'trunk' } }
+    };
+    assert.equal(
+      evaluate(condition, { github }),
+      allowed,
+      [event, action, refType, refName, deleted].join(' ')
+    );
+  }
+  const steps = build.split('\n      - ').slice(1);
+  assert.match(steps[0], /^name: Check out the verified release tag\n/u);
+  assert.doesNotMatch(steps[0], /^\s*(?:if|continue-on-error):/mu);
+  assert.doesNotMatch(build, /uses: actions\/checkout@/u);
+  assert.ok(build.includes('    permissions:\n      contents: read\n'));
+  assert.doesNotMatch(build, /pages: write|id-token: write/u);
+  assert.ok(
+    build.includes(
+      'name: ${{ steps.site.outputs.artifact-name }}\n          path: ${{ steps.site.outputs.path }}'
+    )
+  );
+  assert.ok(deploy.includes('needs: build'));
+  assert.ok(
+    deploy.includes(
+      'permissions:\n      pages: write\n      id-token: write\n    environment:\n      name: github-pages'
+    )
+  );
+  assert.deepEqual(
+    [...deploy.matchAll(/uses: ([^@]+)@/gu)].map((match) => match[1]),
+    ['actions/deploy-pages']
+  );
+  assert.doesNotMatch(deploy, /\brun:|contents:|\$\{\{ inputs\.build-command/u);
+  assert.ok(
+    deploy.includes('artifact_name: ${{ needs.build.outputs.artifact-name }}')
+  );
+});
+
+test('Pages checks out only a tag commit with verified release provenance before building', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-pages-tag-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, 'origin');
+  const checkout = join(root, 'checkout');
+  git(root, 'init', '-b', 'trunk', source);
+  git(source, 'config', 'uploadpack.allowFilter', 'true');
+  writeFileSync(join(source, 'index.html'), 'release');
+  git(source, 'add', 'index.html');
+  git(source, 'commit', '-m', 'Release');
+  const released = git(source, 'rev-parse', 'HEAD');
+  const tag = 'site/v1.2.3';
+  git(source, 'tag', '-a', tag, '-m', 'Release');
+  writeFileSync(join(source, 'index.html'), 'later');
+  git(source, 'commit', '-am', 'Later push');
+  const pushed = git(source, 'rev-parse', 'HEAD');
+  git(source, 'branch', tag, pushed);
+  git(source, 'tag', 'latest-release', pushed);
+  git(source, 'switch', '-c', 'topic', released);
+  git(source, 'commit', '--allow-empty', '-m', 'Unmerged commit');
+  git(source, 'tag', 'other-tag');
+  mkdirSync(checkout);
+
+  const push = {
+    GITHUB_EVENT_NAME: 'push',
+    GITHUB_REF: 'refs/heads/trunk',
+    GITHUB_SHA: pushed,
+    INPUT_TAG: tag,
+    RELEASE_TAG: ''
+  };
+  const publish = {
+    GITHUB_EVENT_NAME: 'release',
+    GITHUB_REF: `refs/tags/${tag}`,
+    GITHUB_SHA: released,
+    INPUT_TAG: '',
+    RELEASE_TAG: tag
+  };
+  const verify = (event: typeof push, expected?: string) => {
+    // Model a reused runner and ensure a rejected source never populates it.
+    rmSync(join(checkout, 'index.html'), { force: true });
+    writeFileSync(join(checkout, 'stale'), 'previous build');
+    const run = spawnSync(
+      'bash',
+      ['-c', script('Check out the verified release tag', DEPLOY_PAGES)],
+      {
+        cwd: checkout,
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GITHUB_WORKSPACE: checkout,
+          GITHUB_SERVER_URL: `file://${root}`,
+          GITHUB_REPOSITORY: 'origin',
+          GH_TOKEN: 'offline',
+          DEFAULT_BRANCH: 'trunk',
+          ...event
+        },
+        encoding: 'utf8'
+      }
+    );
+    assert.equal(
+      run.status === 0,
+      Boolean(expected),
+      run.stderr || JSON.stringify(event)
+    );
+    if (expected) {
+      assert.equal(git(checkout, 'rev-parse', 'HEAD'), expected);
+      assert.equal(git(checkout, 'branch', '--show-current'), '');
+      assert.equal(
+        readFileSync(join(checkout, 'index.html'), 'utf8'),
+        expected === released ? 'release' : 'later'
+      );
+      assert.equal(existsSync(join(checkout, 'stale')), false);
+      assert.doesNotMatch(
+        git(checkout, 'config', '--local', '--list'),
+        /extraheader|offline/iu
+      );
+    } else {
+      assert.equal(existsSync(join(checkout, 'index.html')), false);
+    }
+  };
+
+  verify(push, released);
+  verify({ ...push, INPUT_TAG: 'latest-release' }, pushed);
+  verify(publish, released);
+  verify({ ...publish, INPUT_TAG: tag }, released);
+  for (const input of [
+    '',
+    'trunk',
+    pushed,
+    'v1..2',
+    'missing-tag',
+    'refs/pull/42/head',
+    'other-tag'
+  ])
+    verify({ ...push, INPUT_TAG: input });
+  verify({ ...push, GITHUB_REF: 'refs/heads/Trunk' });
+  verify({ ...publish, INPUT_TAG: 'latest-release' });
+  verify({ ...publish, GITHUB_REF: 'refs/tags/other-tag' });
+  verify({ ...publish, GITHUB_SHA: pushed });
+});
+
+test('Pages validates the built directory before handing it to the artifact uploader', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-pages-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, 'repo');
+  const site = join(workspace, 'dist', 'playground');
+  const output = join(root, 'output');
+  mkdirSync(workspace);
+  const run = (step: string, env: Record<string, string>) =>
+    spawnSync('bash', ['-c', script(step, DEPLOY_PAGES)], {
+      cwd: workspace,
+      env: {
+        ...process.env,
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_OUTPUT: output,
+        GITHUB_RUN_ID: '123',
+        GITHUB_RUN_ATTEMPT: '2',
+        ...env
+      },
+      encoding: 'utf8'
+    });
+
+  const build = (command: string) =>
+    run('Build the site', { BUILD_COMMAND: command });
+  assert.equal(build('false | cat').status, 1);
+  const built = build(
+    'mkdir -p dist/playground && echo playground > dist/playground/index.html'
+  );
+  assert.equal(built.status, 0, built.stderr);
+  const validate = (path: string) => {
+    writeFileSync(output, '');
+    return run('Validate the Pages artifact', { ARTIFACT_PATH: path });
+  };
+  const expected = (directory: string) =>
+    `path=${directory}\nartifact-name=github-pages-123-2\n`;
+  assert.equal(validate('dist/playground/').status, 0);
+  assert.equal(readFileSync(output, 'utf8'), expected(site));
+  mkdirSync(join(site, 'a b'));
+  writeFileSync(join(site, 'a b', 'index.html'), 'ok');
+  assert.equal(validate('./dist/playground/a b').status, 0);
+  assert.equal(readFileSync(output, 'utf8'), expected(join(site, 'a b')));
+
+  mkdirSync(join(workspace, 'empty'));
+  writeFileSync(join(workspace, 'empty', '.env'), 'private');
+  symlinkSync(join(workspace, 'dist'), join(workspace, 'alias'));
+  const rejects = (path: string) => {
+    assert.notEqual(validate(path).status, 0, path);
+    assert.equal(readFileSync(output, 'utf8'), '', path);
+  };
+  for (const path of [
+    '',
+    '.',
+    site,
+    '../repo/dist/playground',
+    '.git',
+    'missing',
+    'empty',
+    'alias/playground',
+    'dist/playground/index.html',
+    'dist/\nplayground'
+  ])
+    rejects(path);
+  const entry = join(site, 'entry');
+  symlinkSync(output, entry);
+  rejects('dist/playground');
+  rmSync(entry);
+  linkSync(output, entry);
+  rejects('dist/playground');
+  rmSync(entry);
+  assert.equal(spawnSync('mkfifo', [entry]).status, 0);
+  rejects('dist/playground');
 });
 
 const PUBLISH_RUST = '_publish-rust-binaries.yml';
