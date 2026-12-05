@@ -2453,32 +2453,49 @@ test('owned files are checked only on pull requests into the integration branch,
 
 const DEPLOY_PAGES = '_deploy-pages.yml';
 
-test('Pages accepts pushes and published releases and only deploy has Pages and OIDC access', () => {
+test('Pages runs only on a default-branch push or a published release tag and isolates deploy permissions', () => {
   const workflow = readFileSync(`.github/workflows/${DEPLOY_PAGES}`, 'utf8');
   const [build, deploy] = workflow.split('\n  deploy:\n');
-  const condition = build.match(/^    if: (.+)$/mu)![1];
-  for (const [event, action, allowed] of [
-    ['push', '', true],
-    ['release', 'published', true],
-    ['release', 'created', false],
-    ['pull_request', 'opened', false],
-    ['pull_request_target', 'opened', false],
-    ['workflow_run', 'completed', false]
+  const condition = build.match(/^    if: >-\n((?:      [^\n]+\n)+)/mu)![1];
+  for (const [event, action, refType, refName, deleted, allowed] of [
+    ['push', '', 'branch', 'trunk', false, true],
+    ['release', 'published', 'tag', 'v1', false, true],
+    ['push', '', 'branch', 'feature', false, false],
+    ['push', '', 'tag', 'trunk', false, false],
+    ['push', '', 'branch', 'trunk', true, false],
+    ['release', 'published', 'branch', 'trunk', false, false],
+    ['release', 'created', 'tag', 'v1', false, false],
+    ['pull_request', 'opened', 'branch', '1/merge', false, false],
+    ['pull_request_target', 'opened', 'branch', 'trunk', false, false],
+    ['workflow_run', 'completed', 'branch', 'trunk', false, false],
+    ['issue_comment', 'created', 'branch', 'trunk', false, false],
+    ['workflow_dispatch', '', 'tag', 'v1', false, false]
   ] as const) {
+    const github = {
+      event_name: event,
+      ref_type: refType,
+      ref_name: refName,
+      event: { action, deleted, repository: { default_branch: 'trunk' } }
+    };
     assert.equal(
-      evaluate(condition, { github: { event_name: event, event: { action } } }),
-      allowed
+      evaluate(condition, { github }),
+      allowed,
+      [event, action, refType, refName, deleted].join(' ')
     );
   }
+  const steps = build.split('\n      - ').slice(1);
+  assert.match(
+    steps[0],
+    /^name: Verify the release tag\n        id: release\n/u
+  );
+  assert.doesNotMatch(steps[0], /^\s*(?:if|continue-on-error):/mu);
+  assert.match(steps[1], /^uses: actions\/checkout@/u);
   assert.ok(
-    build.includes(
-      'ref: ${{ github.sha }}\n          persist-credentials: false'
+    steps[1].includes(
+      'ref: ${{ steps.release.outputs.commit }}\n          persist-credentials: false'
     )
   );
-  const steps = build.split('\n      - ').slice(1);
-  assert.match(steps[0], /^uses: actions\/checkout@/u);
-  assert.match(steps[1], /^name: Switch to the release tag\n/u);
-  assert.doesNotMatch(steps[1], /^\s*if:/mu);
+  assert.equal(build.match(/uses: actions\/checkout@/gu)?.length, 1);
   assert.ok(build.includes('    permissions:\n      contents: read\n'));
   assert.doesNotMatch(build, /pages: write|id-token: write/u);
   assert.ok(
@@ -2502,75 +2519,89 @@ test('Pages accepts pushes and published releases and only deploy has Pages and 
   );
 });
 
-test('Pages requires a tag on push and can use the published release tag', (t) => {
+test('Pages resolves only the release tag commit allowed by the event before checkout', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-pages-tag-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, 'origin');
-  const checkout = join(root, 'checkout');
-  git(root, 'init', '-b', 'main', source);
-  const tag = 'v1.2.3';
-  writeFileSync(join(source, '.nvmrc'), '24\n');
-  git(source, 'add', '.nvmrc');
-  git(source, 'commit', '-m', 'Release');
+  const output = join(root, 'output');
+  git(root, 'init', '-b', 'trunk', source);
+  git(source, 'config', 'uploadpack.allowFilter', 'true');
+  git(source, 'commit', '--allow-empty', '-m', 'Release');
   const released = git(source, 'rev-parse', 'HEAD');
+  const tag = 'site/v1.2.3';
   git(source, 'tag', '-a', tag, '-m', 'Release');
-  writeFileSync(join(source, '.nvmrc'), '26\n');
-  git(source, 'commit', '-am', 'Later push');
-  git(source, 'branch', tag);
-  git(root, 'clone', '--no-tags', '--depth=1', `file://${source}`, checkout);
-  const pushed = git(checkout, 'rev-parse', 'HEAD');
-  assert.notEqual(pushed, released);
-  git(checkout, 'branch', tag, pushed);
+  git(source, 'commit', '--allow-empty', '-m', 'Later push');
+  const pushed = git(source, 'rev-parse', 'HEAD');
+  git(source, 'branch', tag, pushed);
+  git(source, 'tag', 'latest-release', pushed);
+  git(source, 'switch', '-c', 'topic', released);
+  git(source, 'commit', '--allow-empty', '-m', 'Unmerged commit');
+  git(source, 'tag', 'other-tag');
 
-  const selectTag = (tagName: string) =>
-    spawnSync(
+  const push = {
+    GITHUB_EVENT_NAME: 'push',
+    GITHUB_REF: 'refs/heads/trunk',
+    GITHUB_SHA: pushed,
+    INPUT_TAG: tag,
+    RELEASE_TAG: ''
+  };
+  const publish = {
+    GITHUB_EVENT_NAME: 'release',
+    GITHUB_REF: `refs/tags/${tag}`,
+    GITHUB_SHA: released,
+    INPUT_TAG: '',
+    RELEASE_TAG: tag
+  };
+  const verify = (event: typeof push, expected?: string) => {
+    writeFileSync(output, '');
+    const run = spawnSync(
       'bash',
-      ['-c', script('Switch to the release tag', DEPLOY_PAGES)],
+      ['-c', script('Verify the release tag', DEPLOY_PAGES)],
       {
-        cwd: checkout,
+        cwd: root,
         env: {
           ...process.env,
           GIT_CONFIG_GLOBAL: '/dev/null',
-          GITHUB_SERVER_URL: 'https://github.com',
+          RUNNER_TEMP: root,
+          GITHUB_SERVER_URL: `file://${root}`,
+          GITHUB_REPOSITORY: 'origin',
+          GITHUB_OUTPUT: output,
           GH_TOKEN: 'offline',
-          TAG_NAME: tagName
+          DEFAULT_BRANCH: 'trunk',
+          ...event
         },
         encoding: 'utf8'
       }
     );
-  const workflow = readFileSync(`.github/workflows/${DEPLOY_PAGES}`, 'utf8');
-  const expression = workflow.match(/^ +TAG_NAME: (.+)$/mu)![1];
-  const push = { event_name: 'push', sha: pushed, event: {} };
-  const published = {
-    event_name: 'release',
-    sha: released,
-    event: { action: 'published', release: { tag_name: tag } }
+    assert.equal(
+      run.status === 0,
+      Boolean(expected),
+      run.stderr || JSON.stringify(event)
+    );
+    assert.equal(
+      readFileSync(output, 'utf8'),
+      expected ? `commit=${expected}\n` : ''
+    );
   };
-  for (const [github, inputs, succeeds] of [
-    [push, {}, false],
-    [push, { 'tag-name': '' }, false],
-    [push, { 'tag-name': tag }, true],
-    [published, {}, true]
-  ] as const) {
-    git(checkout, 'checkout', '--detach', github.sha);
-    const tagName = evaluate(expression, { github, inputs });
-    const selected = selectTag(String(tagName ?? ''));
-    if (succeeds) {
-      assert.equal(tagName, tag);
-      assert.equal(selected.status, 0, selected.stderr);
-      assert.equal(git(checkout, 'rev-parse', 'HEAD'), released);
-      assert.equal(git(checkout, 'branch', '--show-current'), '');
-      assert.equal(readFileSync(join(checkout, '.nvmrc'), 'utf8'), '24\n');
-    } else {
-      assert.equal(selected.status, 1, selected.stderr);
-      assert.equal(git(checkout, 'rev-parse', 'HEAD'), pushed);
-    }
-  }
 
-  for (const invalid of ['main', pushed, 'v1..2', 'missing-tag']) {
-    assert.notEqual(selectTag(invalid).status, 0, invalid);
-    assert.equal(git(checkout, 'rev-parse', 'HEAD'), released, invalid);
-  }
+  verify(push, released);
+  verify({ ...push, INPUT_TAG: 'latest-release' }, pushed);
+  verify(publish, released);
+  verify({ ...publish, INPUT_TAG: tag }, released);
+  for (const input of [
+    '',
+    'trunk',
+    pushed,
+    'v1..2',
+    'missing-tag',
+    'refs/pull/42/head',
+    'other-tag'
+  ])
+    verify({ ...push, INPUT_TAG: input });
+  verify({ ...push, GITHUB_REF: 'refs/heads/Trunk' });
+  verify({ ...publish, INPUT_TAG: 'latest-release' });
+  verify({ ...publish, GITHUB_REF: 'refs/tags/other-tag' });
+  verify({ ...publish, GITHUB_SHA: pushed });
 });
 
 test('Pages validates the built directory before handing it to the artifact uploader', (t) => {

@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       tag-name:
-        description: Release tag to build. Required on push (release-please's tag-name output). Defaults to the event's tag on a published release.
+        description: Release-please's tag-name output on a default-branch push. On a published release, defaults to and must match the event tag.
         type: string
       build-command:
         description: Trusted shell command that builds the static site from the checkout root.
@@ -31,29 +31,60 @@ permissions: {}
 jobs:
   build:
     name: Build Pages site
-    if: github.event_name == 'push' || (github.event_name == 'release' && github.event.action == 'published')
+    if: >-
+      (github.event_name == 'push' && !github.event.deleted && github.ref_type == 'branch' &&
+       github.ref_name == github.event.repository.default_branch) ||
+      (github.event_name == 'release' && github.event.action == 'published' && github.ref_type == 'tag')
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
     outputs:
       artifact-name: ${{ steps.site.outputs.artifact-name }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-
-      - name: Switch to the release tag
+      - name: Verify the release tag
+        id: release
+        shell: bash
         env:
-          TAG_NAME: ${{ inputs.tag-name || github.event.release.tag_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          INPUT_TAG: ${{ inputs.tag-name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          git check-ref-format "refs/tags/$TAG_NAME"
-          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" \
-            fetch --no-tags --depth=1 origin "+refs/tags/$TAG_NAME:refs/tags/$TAG_NAME"
-          git checkout --detach "refs/tags/$TAG_NAME"
+          case "$GITHUB_EVENT_NAME" in
+            push)
+              [[ "$GITHUB_REF" == "refs/heads/$DEFAULT_BRANCH" ]]
+              tag=$INPUT_TAG
+              ;;
+            release)
+              [[ "$GITHUB_REF" == "refs/tags/$RELEASE_TAG" && "${INPUT_TAG:-$RELEASE_TAG}" == "$RELEASE_TAG" ]]
+              tag=$RELEASE_TAG
+              ;;
+            *) exit 1 ;;
+          esac
+          git check-ref-format "refs/tags/$tag"
+
+          # Inspect only commit history in a fresh bare repo. A delayed release
+          # may tag an ancestor of the push, while a published event names one commit.
+          history=$(mktemp -d "$RUNNER_TEMP/pages-history.XXXXXXXX")
+          trap 'rm -rf -- "$history"' EXIT
+          git init -q --bare "$history"
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth" \
+            git -C "$history" fetch --filter=tree:0 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+              "$GITHUB_SHA" "refs/tags/$tag:refs/tags/$tag"
+          commit=$(git -C "$history" rev-parse --verify "refs/tags/$tag^{commit}")
+          if [[ "$GITHUB_EVENT_NAME" == release ]]; then
+            [[ "$commit" == "$GITHUB_SHA" ]]
+          else
+            git -C "$history" merge-base --is-ancestor "$commit" "$GITHUB_SHA"
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.release.outputs.commit }}
+          persist-credentials: false
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
