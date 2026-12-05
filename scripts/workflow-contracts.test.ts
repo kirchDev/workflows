@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  existsSync,
   linkSync,
   mkdtempSync,
   mkdirSync,
@@ -2484,18 +2485,9 @@ test('Pages runs only on a default-branch push or a published release tag and is
     );
   }
   const steps = build.split('\n      - ').slice(1);
-  assert.match(steps[0], /^uses: actions\/checkout@/u);
-  assert.ok(
-    steps[0].includes(
-      'ref: refs/heads/${{ github.event.repository.default_branch }}'
-    )
-  );
-  assert.ok(
-    steps[0].includes('fetch-depth: 0\n          persist-credentials: false')
-  );
-  assert.match(steps[1], /^name: Check out the verified release tag\n/u);
-  assert.doesNotMatch(steps[1], /^\s*(?:if|continue-on-error):/mu);
-  assert.equal(build.match(/uses: actions\/checkout@/gu)?.length, 1);
+  assert.match(steps[0], /^name: Check out the verified release tag\n/u);
+  assert.doesNotMatch(steps[0], /^\s*(?:if|continue-on-error):/mu);
+  assert.doesNotMatch(build, /uses: actions\/checkout@/u);
   assert.ok(build.includes('    permissions:\n      contents: read\n'));
   assert.doesNotMatch(build, /pages: write|id-token: write/u);
   assert.ok(
@@ -2525,18 +2517,22 @@ test('Pages checks out only a tag commit with verified release provenance before
   const source = join(root, 'origin');
   const checkout = join(root, 'checkout');
   git(root, 'init', '-b', 'trunk', source);
-  git(source, 'commit', '--allow-empty', '-m', 'Release');
+  git(source, 'config', 'uploadpack.allowFilter', 'true');
+  writeFileSync(join(source, 'index.html'), 'release');
+  git(source, 'add', 'index.html');
+  git(source, 'commit', '-m', 'Release');
   const released = git(source, 'rev-parse', 'HEAD');
   const tag = 'site/v1.2.3';
   git(source, 'tag', '-a', tag, '-m', 'Release');
-  git(source, 'commit', '--allow-empty', '-m', 'Later push');
+  writeFileSync(join(source, 'index.html'), 'later');
+  git(source, 'commit', '-am', 'Later push');
   const pushed = git(source, 'rev-parse', 'HEAD');
   git(source, 'branch', tag, pushed);
   git(source, 'tag', 'latest-release', pushed);
   git(source, 'switch', '-c', 'topic', released);
   git(source, 'commit', '--allow-empty', '-m', 'Unmerged commit');
   git(source, 'tag', 'other-tag');
-  git(root, 'clone', '--branch', 'trunk', source, checkout);
+  mkdirSync(checkout);
 
   const push = {
     GITHUB_EVENT_NAME: 'push',
@@ -2553,7 +2549,9 @@ test('Pages checks out only a tag commit with verified release provenance before
     RELEASE_TAG: tag
   };
   const verify = (event: typeof push, expected?: string) => {
-    git(checkout, 'switch', 'trunk');
+    // Model a reused runner and ensure a rejected source never populates it.
+    rmSync(join(checkout, 'index.html'), { force: true });
+    writeFileSync(join(checkout, 'stale'), 'previous build');
     const run = spawnSync(
       'bash',
       ['-c', script('Check out the verified release tag', DEPLOY_PAGES)],
@@ -2562,6 +2560,10 @@ test('Pages checks out only a tag commit with verified release provenance before
         env: {
           ...process.env,
           GIT_CONFIG_GLOBAL: '/dev/null',
+          GITHUB_WORKSPACE: checkout,
+          GITHUB_SERVER_URL: `file://${root}`,
+          GITHUB_REPOSITORY: 'origin',
+          GH_TOKEN: 'offline',
           DEFAULT_BRANCH: 'trunk',
           ...event
         },
@@ -2573,11 +2575,21 @@ test('Pages checks out only a tag commit with verified release provenance before
       Boolean(expected),
       run.stderr || JSON.stringify(event)
     );
-    assert.equal(git(checkout, 'rev-parse', 'HEAD'), expected ?? pushed);
-    assert.equal(
-      git(checkout, 'branch', '--show-current'),
-      expected ? '' : 'trunk'
-    );
+    if (expected) {
+      assert.equal(git(checkout, 'rev-parse', 'HEAD'), expected);
+      assert.equal(git(checkout, 'branch', '--show-current'), '');
+      assert.equal(
+        readFileSync(join(checkout, 'index.html'), 'utf8'),
+        expected === released ? 'release' : 'later'
+      );
+      assert.equal(existsSync(join(checkout, 'stale')), false);
+      assert.doesNotMatch(
+        git(checkout, 'config', '--local', '--list'),
+        /extraheader|offline/iu
+      );
+    } else {
+      assert.equal(existsSync(join(checkout, 'index.html')), false);
+    }
   };
 
   verify(push, released);
