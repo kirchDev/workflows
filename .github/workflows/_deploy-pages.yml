@@ -5,6 +5,9 @@ name: Deploy Pages (reusable)
 on:
   workflow_call:
     inputs:
+      tag-name:
+        description: Release tag to build, from release-please's tag-name output. Omit to build the event commit.
+        type: string
       build-command:
         description: Trusted shell command that builds the static site from the checkout root.
         required: true
@@ -39,6 +42,19 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+
+      - name: Switch to the release tag
+        if: inputs.tag-name != ''
+        env:
+          TAG_NAME: ${{ inputs.tag-name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/$TAG_NAME"
+          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" \
+            fetch --no-tags --depth=1 origin "+refs/tags/$TAG_NAME:refs/tags/$TAG_NAME"
+          git checkout --detach "refs/tags/$TAG_NAME"
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 

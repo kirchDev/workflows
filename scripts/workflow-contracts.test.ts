@@ -2453,7 +2453,7 @@ test('owned files are checked only on pull requests into the integration branch,
 
 const DEPLOY_PAGES = '_deploy-pages.yml';
 
-test('Pages builds the release event commit and only deploy has Pages and OIDC access', () => {
+test('Pages accepts pushes and published releases and only deploy has Pages and OIDC access', () => {
   const workflow = readFileSync(`.github/workflows/${DEPLOY_PAGES}`, 'utf8');
   const [build, deploy] = workflow.split('\n  deploy:\n');
   const condition = build.match(/^    if: (.+)$/mu)![1];
@@ -2475,6 +2475,11 @@ test('Pages builds the release event commit and only deploy has Pages and OIDC a
       'ref: ${{ github.sha }}\n          persist-credentials: false'
     )
   );
+  const steps = build.split('\n      - ').slice(1);
+  assert.match(steps[0], /^uses: actions\/checkout@/u);
+  assert.match(steps[1], /^name: Switch to the release tag\n/u);
+  assert.ok(steps[1].includes("if: inputs.tag-name != ''\n"));
+  assert.ok(steps[1].includes('TAG_NAME: ${{ inputs.tag-name }}\n'));
   assert.ok(build.includes('    permissions:\n      contents: read\n'));
   assert.doesNotMatch(build, /pages: write|id-token: write/u);
   assert.ok(
@@ -2496,6 +2501,54 @@ test('Pages builds the release event commit and only deploy has Pages and OIDC a
   assert.ok(
     deploy.includes('artifact_name: ${{ needs.build.outputs.artifact-name }}')
   );
+});
+
+test('Pages checks out the exact release tag when the triggering push is newer', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-pages-tag-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const source = join(root, 'origin');
+  const checkout = join(root, 'checkout');
+  git(root, 'init', '-b', 'main', source);
+  const tag = 'v1.2.3';
+  writeFileSync(join(source, '.nvmrc'), '24\n');
+  git(source, 'add', '.nvmrc');
+  git(source, 'commit', '-m', 'Release');
+  const released = git(source, 'rev-parse', 'HEAD');
+  git(source, 'tag', '-a', tag, '-m', 'Release');
+  writeFileSync(join(source, '.nvmrc'), '26\n');
+  git(source, 'commit', '-am', 'Later push');
+  git(source, 'branch', tag);
+  git(root, 'clone', '--no-tags', '--depth=1', `file://${source}`, checkout);
+  const pushed = git(checkout, 'rev-parse', 'HEAD');
+  assert.notEqual(pushed, released);
+  git(checkout, 'branch', tag, pushed);
+
+  const selectTag = (tagName: string) =>
+    spawnSync(
+      'bash',
+      ['-c', script('Switch to the release tag', DEPLOY_PAGES)],
+      {
+        cwd: checkout,
+        env: {
+          ...process.env,
+          GIT_CONFIG_GLOBAL: '/dev/null',
+          GITHUB_SERVER_URL: 'https://github.com',
+          GH_TOKEN: 'offline',
+          TAG_NAME: tagName
+        },
+        encoding: 'utf8'
+      }
+    );
+  const selected = selectTag(tag);
+  assert.equal(selected.status, 0, selected.stderr);
+  assert.equal(git(checkout, 'rev-parse', 'HEAD'), released);
+  assert.equal(git(checkout, 'branch', '--show-current'), '');
+  assert.equal(readFileSync(join(checkout, '.nvmrc'), 'utf8'), '24\n');
+
+  for (const invalid of ['main', pushed, 'v1..2', 'missing-tag']) {
+    assert.notEqual(selectTag(invalid).status, 0, invalid);
+    assert.equal(git(checkout, 'rev-parse', 'HEAD'), released, invalid);
+  }
 });
 
 test('Pages validates the built directory before handing it to the artifact uploader', (t) => {
