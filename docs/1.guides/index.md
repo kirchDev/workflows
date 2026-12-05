@@ -1,10 +1,10 @@
 ---
 title: 'Guides'
-description: 'The two tasks this repository asks of a person: moving a repo onto a body, and writing a new one.'
+description: 'Move a repository onto a reusable body, write a new body, or deploy a static site after a release.'
 icon: 'lucide:book-open'
 ---
 
-Both tasks change something outside this repository — the first changes another repo's checks, the second changes what every caller runs. Each page ends with a checklist for that reason.
+Use the migration guide when replacing an existing workflow, the body guide when adding a shared workflow, and the Pages guide when wiring a release to a static site deployment.
 
 ::page-cards
 ::

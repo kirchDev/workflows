@@ -56,10 +56,10 @@ Then delete the body that used to live in that file. Nothing else moves. List `s
 
 A **body** is prefixed with `_` and runs only via `workflow_call`. Anything without the prefix is an ordinary workflow — including this repo's own stubs.
 
-28 bodies in six groups: **branch flow** (`_promotion-pr.yml`, `_queue-branch.yml`, `_fast-forward-queue.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`, `_publish-rust-binaries.yml`), **deploying** (`_deploy-forge.yml`, `_deploy-wrangler.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
+29 bodies in six groups: **branch flow** (`_promotion-pr.yml`, `_queue-branch.yml`, `_fast-forward-queue.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`, `_publish-rust-binaries.yml`), **deploying** (`_deploy-forge.yml`, `_deploy-pages.yml`, `_deploy-wrangler.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
 
 <details>
-<summary>All 28 bodies, and why <code>ci.yml</code> is not one of them</summary>
+<summary>All 29 bodies, and why <code>ci.yml</code> is not one of them</summary>
 
 | Body                      | What it does                                            | Status      |
 | :------------------------ | :------------------------------------------------------ | :---------- |
@@ -73,6 +73,7 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 | `_publish-goreleaser.yml` | Signed Terraform provider artifacts                     | ✅ reusable |
 | `_publish-rust-binaries.yml` | Static Linux binaries of a Rust CLI, with SHA-256 checksums, on its release | ✅ reusable |
 | `_deploy-forge.yml`       | Laravel Forge deployment, with a `validate-secrets` job  | ✅ reusable |
+| `_deploy-pages.yml`       | [Build and deploy a released static site to GitHub Pages](docs/1.guides/3.deploy-a-pages-site.md) | ✅ reusable |
 | `_deploy-wrangler.yml`    | Cloudflare Workers deployment via Wrangler               | ✅ reusable |
 | `_ci-check.yml`           | The gate 11 repos run, derived from `package.json`       | ✅ reusable |
 | `_verified.yml`           | Has this tree already passed? — outputs `skip`           | ✅ reusable |
@@ -96,7 +97,7 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 
 Two bodies were written **ahead of their second caller**, against this repo's usual rule. `app` has Lighthouse and no E2E; `gildstone` has E2E — already as a local `workflow_call` body — and no Lighthouse. They are the same gattung (Laravel plus a JS frontend), so each holds the half the other is missing. `oggsbreinig` is a third repo of that shape with no `ci.yml` yet, and `saas-template` exists to produce more. Waiting there would mean the third repo starts by copying eighty lines.
 
-What stays repo-owned: `infrastructure`'s `plan` and `apply` — every other deploy calls `_deploy-forge.yml` or `_deploy-wrangler.yml`.
+What stays repo-owned: `infrastructure`'s `plan` and `apply` — other deploy targets have a body under `_deploy-*.yml`.
 
 </details>
 

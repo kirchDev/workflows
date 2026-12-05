@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import {
+  linkSync,
   mkdtempSync,
   mkdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -2447,6 +2449,125 @@ test('owned files are checked only on pull requests into the integration branch,
   assert.ok(
     stub.includes('uses: ./.github/workflows/_release-owned-files.yml')
   );
+});
+
+const DEPLOY_PAGES = '_deploy-pages.yml';
+
+test('Pages builds the release event commit and only deploy has Pages and OIDC access', () => {
+  const workflow = readFileSync(`.github/workflows/${DEPLOY_PAGES}`, 'utf8');
+  const [build, deploy] = workflow.split('\n  deploy:\n');
+  const condition = build.match(/^    if: (.+)$/mu)![1];
+  for (const [event, action, allowed] of [
+    ['push', '', true],
+    ['release', 'published', true],
+    ['release', 'created', false],
+    ['pull_request', 'opened', false],
+    ['pull_request_target', 'opened', false],
+    ['workflow_run', 'completed', false]
+  ] as const) {
+    assert.equal(
+      evaluate(condition, { github: { event_name: event, event: { action } } }),
+      allowed
+    );
+  }
+  assert.ok(
+    build.includes(
+      'ref: ${{ github.sha }}\n          persist-credentials: false'
+    )
+  );
+  assert.ok(build.includes('    permissions:\n      contents: read\n'));
+  assert.doesNotMatch(build, /pages: write|id-token: write/u);
+  assert.ok(
+    build.includes(
+      'name: ${{ steps.site.outputs.artifact-name }}\n          path: ${{ steps.site.outputs.path }}'
+    )
+  );
+  assert.ok(deploy.includes('needs: build'));
+  assert.ok(
+    deploy.includes(
+      'permissions:\n      pages: write\n      id-token: write\n    environment:\n      name: github-pages'
+    )
+  );
+  assert.deepEqual(
+    [...deploy.matchAll(/uses: ([^@]+)@/gu)].map((match) => match[1]),
+    ['actions/deploy-pages']
+  );
+  assert.doesNotMatch(deploy, /\brun:|contents:|\$\{\{ inputs\.build-command/u);
+  assert.ok(
+    deploy.includes('artifact_name: ${{ needs.build.outputs.artifact-name }}')
+  );
+});
+
+test('Pages validates the built directory before handing it to the artifact uploader', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-pages-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, 'repo');
+  const site = join(workspace, 'dist', 'playground');
+  const output = join(root, 'output');
+  mkdirSync(workspace);
+  const run = (step: string, env: Record<string, string>) =>
+    spawnSync('bash', ['-c', script(step, DEPLOY_PAGES)], {
+      cwd: workspace,
+      env: {
+        ...process.env,
+        GITHUB_WORKSPACE: workspace,
+        GITHUB_OUTPUT: output,
+        GITHUB_RUN_ID: '123',
+        GITHUB_RUN_ATTEMPT: '2',
+        ...env
+      },
+      encoding: 'utf8'
+    });
+
+  const build = (command: string) =>
+    run('Build the site', { BUILD_COMMAND: command });
+  assert.equal(build('false | cat').status, 1);
+  const built = build(
+    'mkdir -p dist/playground && echo playground > dist/playground/index.html'
+  );
+  assert.equal(built.status, 0, built.stderr);
+  const validate = (path: string) => {
+    writeFileSync(output, '');
+    return run('Validate the Pages artifact', { ARTIFACT_PATH: path });
+  };
+  const expected = (directory: string) =>
+    `path=${directory}\nartifact-name=github-pages-123-2\n`;
+  assert.equal(validate('dist/playground/').status, 0);
+  assert.equal(readFileSync(output, 'utf8'), expected(site));
+  mkdirSync(join(site, 'a b'));
+  writeFileSync(join(site, 'a b', 'index.html'), 'ok');
+  assert.equal(validate('./dist/playground/a b').status, 0);
+  assert.equal(readFileSync(output, 'utf8'), expected(join(site, 'a b')));
+
+  mkdirSync(join(workspace, 'empty'));
+  writeFileSync(join(workspace, 'empty', '.env'), 'private');
+  symlinkSync(join(workspace, 'dist'), join(workspace, 'alias'));
+  const rejects = (path: string) => {
+    assert.notEqual(validate(path).status, 0, path);
+    assert.equal(readFileSync(output, 'utf8'), '', path);
+  };
+  for (const path of [
+    '',
+    '.',
+    site,
+    '../repo/dist/playground',
+    '.git',
+    'missing',
+    'empty',
+    'alias/playground',
+    'dist/playground/index.html',
+    'dist/\nplayground'
+  ])
+    rejects(path);
+  const entry = join(site, 'entry');
+  symlinkSync(output, entry);
+  rejects('dist/playground');
+  rmSync(entry);
+  linkSync(output, entry);
+  rejects('dist/playground');
+  rmSync(entry);
+  assert.equal(spawnSync('mkfifo', [entry]).status, 0);
+  rejects('dist/playground');
 });
 
 const PUBLISH_RUST = '_publish-rust-binaries.yml';
