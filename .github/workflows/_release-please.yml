@@ -174,24 +174,29 @@ jobs:
           PACKAGE_PATH: ${{ inputs.package-path }}
           ROOT_CREATED: ${{ steps.release.outputs.release_created }}
           ROOT_TAG: ${{ steps.release.outputs.tag_name }}
-          PATH_CREATED: ${{ steps.release.outputs.releases_created == 'true' && steps.release.outputs[format('{0}--release_created', inputs.package-path)] || 'false' }}
+          PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
+          PATH_CREATED: ${{ steps.release.outputs[format('{0}--release_created', inputs.package-path)] }}
           PATH_TAG: ${{ steps.release.outputs[format('{0}--tag_name', inputs.package-path)] }}
-          # Runner output keys ignore case. The pinned action also emits the
-          # release's original path, so check which package supplied the tag.
-          RELEASED_PATH: ${{ steps.release.outputs[format('{0}--path', inputs.package-path)] }}
+        shell: python3 {0}
         run: |
-          set -euo pipefail
-          if [[ -z "${PACKAGE_PATH:-}" || "$PACKAGE_PATH" == '.' ]]; then
-            created=$ROOT_CREATED
-            tag=$ROOT_TAG
-          elif [[ "$PATH_CREATED" == 'true' && "$RELEASED_PATH" == "$PACKAGE_PATH" ]]; then
-            created=true
-            tag=$PATH_TAG
-          else
-            created=false
-            tag=''
-          fi
-          printf 'release-created=%s\ntag-name=%s\n' "$created" "$tag" >> "$GITHUB_OUTPUT"
+          import json
+          import os
+
+          env = os.environ
+          path = env.get("PACKAGE_PATH", "")
+          if path in ("", "."):
+              created, tag = env["ROOT_CREATED"], env["ROOT_TAG"]
+          else:
+              created, tag = "false", ""
+              # Runner output keys ignore case. Only trust the prefixed fields
+              # when the JSON array identifies one release with this spelling.
+              paths = json.loads(env["PATHS_RELEASED"] or "[]")
+              matches = [p for p in paths if p.casefold() == path.casefold()]
+              if matches == [path] and env["PATH_CREATED"] == "true" and env["PATH_TAG"]:
+                  created, tag = "true", env["PATH_TAG"]
+
+          with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              print(f"release-created={created}\ntag-name={tag}", file=output)
 
       # release-please cuts exact tags only — `v0.1.0`, never `v0`. The moving
       # major alias has to be maintained separately, and this is the step that

@@ -1311,7 +1311,8 @@ test('release outputs select the exact manifest package and preserve root output
     'Select package release outputs',
     '_release-please.yml'
   );
-  assert.doesNotMatch(selector, /toJSON/i);
+  assert.doesNotMatch(selector, /toJSON|--body|--path\b/i);
+  assert.match(selector, /^        shell: python3 \{0\}$/m);
   assert.match(
     selector,
     /PATH_CREATED: .*outputs\[format\('\{0\}--release_created', inputs\.package-path\)\]/
@@ -1322,8 +1323,14 @@ test('release outputs select the exact manifest package and preserve root output
   );
   assert.match(
     selector,
-    /RELEASED_PATH: .*outputs\[format\('\{0\}--path', inputs\.package-path\)\]/
+    /PATHS_RELEASED: \$\{\{ steps\.release\.outputs\.paths_released \}\}/
   );
+  const simultaneous = (...components: Record<string, string>[]) => ({
+    ...Object.assign({}, ...components),
+    paths_released: JSON.stringify(
+      components.flatMap((component) => JSON.parse(component.paths_released))
+    )
+  });
   const check = (
     path: string | undefined,
     releases: Record<string, string>,
@@ -1337,19 +1344,15 @@ test('release outputs select the exact manifest package and preserve root output
     );
     const lookup = (key: string) =>
       outputs.get(`${path}--${key}`.toLowerCase()) ?? '';
-    const run = spawnSync('/bin/bash', ['-c', command], {
+    const run = spawnSync('python3', ['-c', command], {
       env: {
         ...process.env,
         PACKAGE_PATH: path,
         ROOT_CREATED: releases.release_created ?? '',
         ROOT_TAG: releases.tag_name ?? '',
-        PATH: dir, // The selector uses only shell builtins.
-        PATH_CREATED:
-          releases.releases_created === 'true'
-            ? lookup('release_created')
-            : 'false',
+        PATHS_RELEASED: releases.paths_released ?? '',
+        PATH_CREATED: lookup('release_created'),
         PATH_TAG: lookup('tag_name'),
-        RELEASED_PATH: lookup('path'),
         GITHUB_OUTPUT: output
       },
       encoding: 'utf8'
@@ -1363,36 +1366,58 @@ test('release outputs select the exact manifest package and preserve root output
   try {
     for (const path of [undefined, '', '.']) {
       check(path, root, 'true', 'v4.0.0');
-      check(path, { ...root, ...cli }, 'true', 'v4.0.0');
+      check(path, simultaneous(root, cli), 'true', 'v4.0.0');
       check(path, cli, '');
       check(path, { release_created: 'false' }, 'false');
     }
     check('crates/cli', cli, 'true', 'cli-v2.1.0-beta.3');
     check('crates/cli', sibling, 'false');
+    check('crates/cli', root, 'false');
+    check('crates/cl', cli, 'false');
     check('crates/CLI', cli, 'false');
     const upper = {
-      'crates/CLI--path': 'crates/CLI',
+      paths_released: '["crates/CLI"]',
       'crates/CLI--tag_name': 'upper-v1.0.0',
       'crates/CLI--release_created': 'true'
     };
-    check('crates/cli', { ...cli, ...upper }, 'false');
-    check('crates/CLI', { ...cli, ...upper }, 'true', 'upper-v1.0.0');
+    check('crates/CLI', upper, 'true', 'upper-v1.0.0');
+    for (const releases of [
+      simultaneous(cli, upper),
+      simultaneous(upper, cli)
+    ]) {
+      check('crates/cli', releases, 'false');
+      check('crates/CLI', releases, 'false');
+      check(
+        'crates/cli-extra',
+        simultaneous(releases, sibling),
+        'true',
+        'cli-extra-v3.0.0'
+      );
+    }
     check(
       'crates/cli',
-      { ...cli, ...sibling, 'crates/cli-extra--body': 'x'.repeat(256 * 1024) },
+      {
+        ...simultaneous(cli, sibling),
+        'crates/cli-extra--body': 'x'.repeat(256 * 1024)
+      },
       'true',
       'cli-v2.1.0-beta.3'
     );
-    check('crates/cli', { ...sibling, ...cli }, 'true', 'cli-v2.1.0-beta.3');
+    check(
+      'crates/cli',
+      simultaneous(sibling, cli),
+      'true',
+      'cli-v2.1.0-beta.3'
+    );
     check(
       'crates/cli-extra',
-      { ...cli, ...sibling },
+      simultaneous(cli, sibling),
       'true',
       'cli-extra-v3.0.0'
     );
     check(
       'crates/cli',
-      { ...sibling, ...cli, ...root },
+      simultaneous(sibling, cli, root),
       'true',
       'cli-v2.1.0-beta.3'
     );
@@ -1406,6 +1431,7 @@ test('release outputs select the exact manifest package and preserve root output
       { ...cli, 'crates/cli--release_created': 'false' },
       'false'
     );
+    check('crates/cli', { ...cli, 'crates/cli--tag_name': '' }, 'false');
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
