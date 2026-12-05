@@ -32,11 +32,6 @@ on:
         required: false
         type: string
         default: .release-please-manifest.json
-      package-path:
-        description: Manifest package path whose release-created and tag-name outputs to return.
-        required: false
-        type: string
-        default: '.'
       major-alias:
         description: >-
           After a release, move the `v<major>` tag onto it, the way
@@ -57,10 +52,10 @@ on:
         required: false
     outputs:
       release-created:
-        description: '"true" when this run released the selected package.'
+        description: '"true" when this run cut a release — gate any publishing job on it.'
         value: ${{ jobs.release-please.outputs.release-created }}
       tag-name:
-        description: Exact release tag of the selected package, if released.
+        description: Tag of the release that was cut, if any.
         value: ${{ jobs.release-please.outputs.tag-name }}
 
 # The discriminator is NOT decoration. Inside a called workflow
@@ -87,8 +82,8 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      release-created: ${{ steps.selected.outputs.release-created }}
-      tag-name: ${{ steps.selected.outputs.tag-name }}
+      release-created: ${{ steps.release.outputs.release_created }}
+      tag-name: ${{ steps.release.outputs.tag_name }}
     steps:
       # DERIVED, not configured: each owner authenticates as a different machine
       # account and reads only its own `-ci` mirror, so the id follows the owner.
@@ -168,36 +163,6 @@ jobs:
           config-file: ${{ inputs.config-file }}
           manifest-file: ${{ inputs.manifest-file }}
 
-      - name: Select package release outputs
-        id: selected
-        env:
-          PACKAGE_PATH: ${{ inputs.package-path }}
-          ROOT_CREATED: ${{ steps.release.outputs.release_created }}
-          ROOT_TAG: ${{ steps.release.outputs.tag_name }}
-          PATHS_RELEASED: ${{ steps.release.outputs.paths_released }}
-          PATH_CREATED: ${{ steps.release.outputs[format('{0}--release_created', inputs.package-path)] }}
-          PATH_TAG: ${{ steps.release.outputs[format('{0}--tag_name', inputs.package-path)] }}
-        shell: python3 {0}
-        run: |
-          import json
-          import os
-
-          env = os.environ
-          path = env.get("PACKAGE_PATH", "")
-          if path in ("", "."):
-              created, tag = env["ROOT_CREATED"], env["ROOT_TAG"]
-          else:
-              created, tag = "false", ""
-              # Runner output keys ignore case. Only trust the prefixed fields
-              # when the JSON array identifies one release with this spelling.
-              paths = json.loads(env["PATHS_RELEASED"] or "[]")
-              matches = [p for p in paths if p.casefold() == path.casefold()]
-              if matches == [path] and env["PATH_CREATED"] == "true" and env["PATH_TAG"]:
-                  created, tag = "true", env["PATH_TAG"]
-
-          with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
-              print(f"release-created={created}\ntag-name={tag}", file=output)
-
       # release-please cuts exact tags only — `v0.1.0`, never `v0`. The moving
       # major alias has to be maintained separately, and this is the step that
       # does it: `@v1` then means "the newest v1.x.y", exactly as
@@ -245,16 +210,6 @@ jobs:
             echo "::notice::Created $alias at $TAG ($SHA)."
           fi
 
-      # The runner evaluates step env before if or continue-on-error. Probe
-      # serialization in a best-effort run input first. Two copies ensure
-      # room for the cleanup env and its other variables. Only a boolean
-      # enters the shell, and an expression memory-limit error skips cleanup.
-      - name: Check whether release outputs fit branch cleanup
-        id: cleanup-input
-        if: steps.release.outputs.releases_created == 'true'
-        continue-on-error: true
-        run: test "${{ format('{0}{0}', toJSON(steps.release.outputs)) != '' }}" = true
-
       # THE REPO-WIDE "AUTO-DELETE HEAD BRANCHES" TOGGLE IS NOT AN OPTION HERE,
       # and that is the whole reason this step exists. Under the estate's
       # branching model `dev` is itself a pull request's head branch — the
@@ -276,14 +231,11 @@ jobs:
       # lookup or delete is tolerated rather than failing a release that has
       # otherwise shipped.
       - name: Delete the released PR's branch
-        if: steps.cleanup-input.outcome == 'success'
-        # A large output map can exceed the runner's environment limit before
-        # the shell starts. A cleanup failure must still allow publishing.
-        continue-on-error: true
+        if: steps.release.outputs.releases_created == 'true'
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           GH_REPO: ${{ github.repository }}
-          OUTPUTS: ${{ steps.cleanup-input.outcome == 'success' && toJSON(steps.release.outputs) || '{}' }}
+          OUTPUTS: ${{ toJSON(steps.release.outputs) }}
         run: |
           set -euo pipefail
           prs=$(jq -r 'to_entries[]
