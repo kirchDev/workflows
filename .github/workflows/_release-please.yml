@@ -32,6 +32,11 @@ on:
         required: false
         type: string
         default: .release-please-manifest.json
+      package-path:
+        description: Manifest package path whose release-created and tag-name outputs to return.
+        required: false
+        type: string
+        default: '.'
       major-alias:
         description: >-
           After a release, move the `v<major>` tag onto it, the way
@@ -52,10 +57,10 @@ on:
         required: false
     outputs:
       release-created:
-        description: '"true" when this run cut a release — gate any publishing job on it.'
+        description: '"true" when this run released the selected package.'
         value: ${{ jobs.release-please.outputs.release-created }}
       tag-name:
-        description: Tag of the release that was cut, if any.
+        description: Exact release tag of the selected package, if released.
         value: ${{ jobs.release-please.outputs.tag-name }}
 
 # The discriminator is NOT decoration. Inside a called workflow
@@ -82,8 +87,8 @@ jobs:
       contents: write
       pull-requests: write
     outputs:
-      release-created: ${{ steps.release.outputs.release_created }}
-      tag-name: ${{ steps.release.outputs.tag_name }}
+      release-created: ${{ steps.selected.outputs.release-created }}
+      tag-name: ${{ steps.selected.outputs.tag-name }}
     steps:
       # DERIVED, not configured: each owner authenticates as a different machine
       # account and reads only its own `-ci` mirror, so the id follows the owner.
@@ -162,6 +167,28 @@ jobs:
           token: ${{ steps.app-token.outputs.token }}
           config-file: ${{ inputs.config-file }}
           manifest-file: ${{ inputs.manifest-file }}
+
+      - name: Select package release outputs
+        id: selected
+        env:
+          PACKAGE_PATH: ${{ inputs.package-path }}
+          ROOT_CREATED: ${{ steps.release.outputs.release_created }}
+          ROOT_TAG: ${{ steps.release.outputs.tag_name }}
+          # A PR-only run can carry large PR bodies. Only read the full output
+          # map when a release could have produced path-prefixed keys.
+          PACKAGE_OUTPUTS: ${{ inputs.package-path && inputs.package-path != '.' && steps.release.outputs.releases_created == 'true' && toJSON(steps.release.outputs) || '{}' }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${PACKAGE_PATH:-}" || "$PACKAGE_PATH" == '.' ]]; then
+            printf 'release-created=%s\ntag-name=%s\n' "$ROOT_CREATED" "$ROOT_TAG" >> "$GITHUB_OUTPUT"
+          else
+            jq -r --arg path "$PACKAGE_PATH" '
+              if .[$path + "--release_created"] == "true" then
+                "release-created=true", "tag-name=\(.[$path + "--tag_name"] // "")"
+              else
+                "release-created=false", "tag-name="
+              end' <<< "$PACKAGE_OUTPUTS" >> "$GITHUB_OUTPUT"
+          fi
 
       # release-please cuts exact tags only — `v0.1.0`, never `v0`. The moving
       # major alias has to be maintained separately, and this is the step that

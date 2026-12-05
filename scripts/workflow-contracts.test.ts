@@ -1292,6 +1292,77 @@ test('the landing waits for every expected check from the PR itself and never la
   );
 });
 
+test('release outputs select the exact manifest package and preserve root outputs', () => {
+  const { root, cli, sibling } = JSON.parse(
+    readFileSync('fixtures/release-please/manifest-outputs.json', 'utf8')
+  ) as Record<'root' | 'cli' | 'sibling', Record<string, string>>;
+  const dir = mkdtempSync(join(tmpdir(), 'workflow-release-outputs-'));
+  const output = join(dir, 'output');
+  const command = script(
+    'Select package release outputs',
+    '_release-please.yml'
+  );
+  const check = (
+    path: string | undefined,
+    releases: Record<string, string>,
+    expectedFlag: string,
+    expectedTag = ''
+  ) => {
+    writeFileSync(output, '');
+    const run = spawnSync('bash', ['-c', command], {
+      env: {
+        ...process.env,
+        PACKAGE_PATH: path,
+        ROOT_CREATED: releases.release_created ?? '',
+        ROOT_TAG: releases.tag_name ?? '',
+        PACKAGE_OUTPUTS: JSON.stringify(releases),
+        GITHUB_OUTPUT: output
+      },
+      encoding: 'utf8'
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.equal(
+      readFileSync(output, 'utf8'),
+      `release-created=${expectedFlag}\ntag-name=${expectedTag}\n`
+    );
+  };
+  try {
+    for (const path of [undefined, '', '.']) {
+      check(path, root, 'true', 'v4.0.0');
+      check(path, { ...root, ...cli }, 'true', 'v4.0.0');
+      check(path, cli, '');
+      check(path, { release_created: 'false' }, 'false');
+    }
+    check('crates/cli', cli, 'true', 'cli-v2.1.0-beta.3');
+    check('crates/cli', sibling, 'false');
+    check('crates/cli', { ...sibling, ...cli }, 'true', 'cli-v2.1.0-beta.3');
+    check(
+      'crates/cli-extra',
+      { ...cli, ...sibling },
+      'true',
+      'cli-extra-v3.0.0'
+    );
+    check(
+      'crates/cli',
+      { ...sibling, ...cli, ...root },
+      'true',
+      'cli-v2.1.0-beta.3'
+    );
+    check(
+      'crates/cli',
+      { releases_created: 'false', paths_released: '[]' },
+      'false'
+    );
+    check(
+      'crates/cli',
+      { ...root, 'crates/cli--release_created': 'false' },
+      'false'
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("a release deletes only the released PR's own branch, never by prefix", () => {
   const fake = [
     '#!/usr/bin/env bash',

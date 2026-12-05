@@ -1,0 +1,17 @@
+{
+  "root": {
+    "releases_created": "true",
+    "release_created": "true",
+    "tag_name": "v4.0.0"
+  },
+  "cli": {
+    "releases_created": "true",
+    "crates/cli--release_created": "true",
+    "crates/cli--tag_name": "cli-v2.1.0-beta.3"
+  },
+  "sibling": {
+    "releases_created": "true",
+    "crates/cli-extra--release_created": "true",
+    "crates/cli-extra--tag_name": "cli-extra-v3.0.0"
+  }
+}
