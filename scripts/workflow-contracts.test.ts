@@ -2484,17 +2484,17 @@ test('Pages runs only on a default-branch push or a published release tag and is
     );
   }
   const steps = build.split('\n      - ').slice(1);
-  assert.match(
-    steps[0],
-    /^name: Verify the release tag\n        id: release\n/u
-  );
-  assert.doesNotMatch(steps[0], /^\s*(?:if|continue-on-error):/mu);
-  assert.match(steps[1], /^uses: actions\/checkout@/u);
+  assert.match(steps[0], /^uses: actions\/checkout@/u);
   assert.ok(
-    steps[1].includes(
-      'ref: ${{ steps.release.outputs.commit }}\n          persist-credentials: false'
+    steps[0].includes(
+      'ref: refs/heads/${{ github.event.repository.default_branch }}'
     )
   );
+  assert.ok(
+    steps[0].includes('fetch-depth: 0\n          persist-credentials: false')
+  );
+  assert.match(steps[1], /^name: Check out the verified release tag\n/u);
+  assert.doesNotMatch(steps[1], /^\s*(?:if|continue-on-error):/mu);
   assert.equal(build.match(/uses: actions\/checkout@/gu)?.length, 1);
   assert.ok(build.includes('    permissions:\n      contents: read\n'));
   assert.doesNotMatch(build, /pages: write|id-token: write/u);
@@ -2519,13 +2519,12 @@ test('Pages runs only on a default-branch push or a published release tag and is
   );
 });
 
-test('Pages resolves only the release tag commit allowed by the event before checkout', (t) => {
+test('Pages checks out only a tag commit with verified release provenance before building', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-pages-tag-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, 'origin');
-  const output = join(root, 'output');
+  const checkout = join(root, 'checkout');
   git(root, 'init', '-b', 'trunk', source);
-  git(source, 'config', 'uploadpack.allowFilter', 'true');
   git(source, 'commit', '--allow-empty', '-m', 'Release');
   const released = git(source, 'rev-parse', 'HEAD');
   const tag = 'site/v1.2.3';
@@ -2537,6 +2536,7 @@ test('Pages resolves only the release tag commit allowed by the event before che
   git(source, 'switch', '-c', 'topic', released);
   git(source, 'commit', '--allow-empty', '-m', 'Unmerged commit');
   git(source, 'tag', 'other-tag');
+  git(root, 'clone', '--branch', 'trunk', source, checkout);
 
   const push = {
     GITHUB_EVENT_NAME: 'push',
@@ -2553,20 +2553,15 @@ test('Pages resolves only the release tag commit allowed by the event before che
     RELEASE_TAG: tag
   };
   const verify = (event: typeof push, expected?: string) => {
-    writeFileSync(output, '');
+    git(checkout, 'switch', 'trunk');
     const run = spawnSync(
       'bash',
-      ['-c', script('Verify the release tag', DEPLOY_PAGES)],
+      ['-c', script('Check out the verified release tag', DEPLOY_PAGES)],
       {
-        cwd: root,
+        cwd: checkout,
         env: {
           ...process.env,
           GIT_CONFIG_GLOBAL: '/dev/null',
-          RUNNER_TEMP: root,
-          GITHUB_SERVER_URL: `file://${root}`,
-          GITHUB_REPOSITORY: 'origin',
-          GITHUB_OUTPUT: output,
-          GH_TOKEN: 'offline',
           DEFAULT_BRANCH: 'trunk',
           ...event
         },
@@ -2578,9 +2573,10 @@ test('Pages resolves only the release tag commit allowed by the event before che
       Boolean(expected),
       run.stderr || JSON.stringify(event)
     );
+    assert.equal(git(checkout, 'rev-parse', 'HEAD'), expected ?? pushed);
     assert.equal(
-      readFileSync(output, 'utf8'),
-      expected ? `commit=${expected}\n` : ''
+      git(checkout, 'branch', '--show-current'),
+      expected ? '' : 'trunk'
     );
   };
 
