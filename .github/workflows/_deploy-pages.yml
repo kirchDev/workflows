@@ -6,7 +6,7 @@ on:
   workflow_call:
     inputs:
       tag-name:
-        description: Release tag to build, from release-please's tag-name output. Omit to build the event commit.
+        description: Release tag to build. Required on push (release-please's tag-name output). Defaults to the event's tag on a published release.
         type: string
       build-command:
         description: Trusted shell command that builds the static site from the checkout root.
@@ -44,9 +44,8 @@ jobs:
           persist-credentials: false
 
       - name: Switch to the release tag
-        if: inputs.tag-name != ''
         env:
-          TAG_NAME: ${{ inputs.tag-name }}
+          TAG_NAME: ${{ inputs.tag-name || github.event.release.tag_name }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail

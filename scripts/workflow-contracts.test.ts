@@ -547,15 +547,15 @@ test('draft pull requests skip CodeQL and leave both gates skipped, not green', 
   assert.match(stub, /types: \[[^\]]*ready_for_review[^\]]*\]/u);
 });
 
-// Evaluates the subset of the Actions expression language a job `if:` here
-// uses — `||`, `&&`, `!`, parentheses, `==`/`!=`, string and boolean literals,
+// Evaluates the subset of the Actions expression language these workflows
+// use — `||`, `&&`, `!`, parentheses, `==`/`!=`, string and boolean literals,
 // context paths and `cancelled()` — with its documented loose equality: values
 // of different types compare as numbers (null and false are 0, true is 1), and
 // strings compare case-insensitively.
 function evaluate(
   expression: string,
   context: Record<string, unknown>
-): boolean {
+): unknown {
   const source = expression.replace(/^\$\{\{\s*|\s*\}\}$/gu, '');
   const tokens =
     source.match(/\|\||&&|[!=]=|!|\(|\)|'(?:[^']|'')*'|[\w.-]+(?:\(\))?/gu) ??
@@ -603,7 +603,7 @@ function evaluate(
     while (tokens[at] === '&&') {
       at++;
       const right = equality();
-      left = truthy(left) && truthy(right);
+      left = truthy(left) ? right : left;
     }
     return left;
   };
@@ -612,13 +612,13 @@ function evaluate(
     while (tokens[at] === '||') {
       at++;
       const right = and();
-      left = truthy(left) || truthy(right);
+      left = truthy(left) ? left : right;
     }
     return left;
   };
   const result = or();
   assert.equal(at, tokens.length, source);
-  return truthy(result);
+  return result;
 }
 
 test('a push runs the check and its gate; a draft pull request skips both', () => {
@@ -2478,8 +2478,7 @@ test('Pages accepts pushes and published releases and only deploy has Pages and 
   const steps = build.split('\n      - ').slice(1);
   assert.match(steps[0], /^uses: actions\/checkout@/u);
   assert.match(steps[1], /^name: Switch to the release tag\n/u);
-  assert.ok(steps[1].includes("if: inputs.tag-name != ''\n"));
-  assert.ok(steps[1].includes('TAG_NAME: ${{ inputs.tag-name }}\n'));
+  assert.doesNotMatch(steps[1], /^\s*if:/mu);
   assert.ok(build.includes('    permissions:\n      contents: read\n'));
   assert.doesNotMatch(build, /pages: write|id-token: write/u);
   assert.ok(
@@ -2503,7 +2502,7 @@ test('Pages accepts pushes and published releases and only deploy has Pages and 
   );
 });
 
-test('Pages checks out the exact release tag when the triggering push is newer', (t) => {
+test('Pages requires a tag on push and can use the published release tag', (t) => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-pages-tag-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const source = join(root, 'origin');
@@ -2539,11 +2538,34 @@ test('Pages checks out the exact release tag when the triggering push is newer',
         encoding: 'utf8'
       }
     );
-  const selected = selectTag(tag);
-  assert.equal(selected.status, 0, selected.stderr);
-  assert.equal(git(checkout, 'rev-parse', 'HEAD'), released);
-  assert.equal(git(checkout, 'branch', '--show-current'), '');
-  assert.equal(readFileSync(join(checkout, '.nvmrc'), 'utf8'), '24\n');
+  const workflow = readFileSync(`.github/workflows/${DEPLOY_PAGES}`, 'utf8');
+  const expression = workflow.match(/^ +TAG_NAME: (.+)$/mu)![1];
+  const push = { event_name: 'push', sha: pushed, event: {} };
+  const published = {
+    event_name: 'release',
+    sha: released,
+    event: { action: 'published', release: { tag_name: tag } }
+  };
+  for (const [github, inputs, succeeds] of [
+    [push, {}, false],
+    [push, { 'tag-name': '' }, false],
+    [push, { 'tag-name': tag }, true],
+    [published, {}, true]
+  ] as const) {
+    git(checkout, 'checkout', '--detach', github.sha);
+    const tagName = evaluate(expression, { github, inputs });
+    const selected = selectTag(String(tagName ?? ''));
+    if (succeeds) {
+      assert.equal(tagName, tag);
+      assert.equal(selected.status, 0, selected.stderr);
+      assert.equal(git(checkout, 'rev-parse', 'HEAD'), released);
+      assert.equal(git(checkout, 'branch', '--show-current'), '');
+      assert.equal(readFileSync(join(checkout, '.nvmrc'), 'utf8'), '24\n');
+    } else {
+      assert.equal(selected.status, 1, selected.stderr);
+      assert.equal(git(checkout, 'rev-parse', 'HEAD'), pushed);
+    }
+  }
 
   for (const invalid of ['main', pushed, 'v1..2', 'missing-tag']) {
     assert.notEqual(selectTag(invalid).status, 0, invalid);
