@@ -231,17 +231,6 @@ jobs:
 
 `_publish-npm.yml` publishes in the caller's `npm` environment, which kirchDev/infrastructure restricts to `main`. The package's trusted publisher on npmjs.com names that environment along with the caller's workflow file, so a copy of the workflow on another branch cannot publish.
 
-For a monorepo, set `package-path` on the **release-please job** to the exact package path in the manifest. For example, a caller publishing the CLI adds this to that job:
-
-```yaml
-    with:
-      package-path: crates/cli
-```
-
-When `crates/cli` releases, `release-created` is the string `'true'` and `tag-name` is its exact tag, even if siblings release alongside it. When only siblings release or nothing releases, the outputs are `'false'` and an empty tag. Omitting `package-path`, passing an empty string, or setting it to `.` forwards the original root outputs. The input selects the outputs a publishing job reads. Release-please still processes the full manifest.
-
-The selector uses Python 3's standard library to parse the `paths_released` JSON array. It reads only the path list and individual release flags and tags. GitHub Actions looks up output keys case-insensitively, so the selected spelling must match exactly and be unique among released paths when compared without case. If both `crates/cli` and `crates/CLI` release, selecting either returns `'false'` and an empty tag. [Pinned action output reference](https://github.com/googleapis/release-please-action/blob/45996ed1f6d02564a971a2fa1b5860e934307cf7/README.md#outputs)
-
 **A Rust CLI ships prebuilt binaries** through `_publish-rust-binaries.yml`, which builds the tag and attaches the assets to the release release-please just created. It needs no secret; the job uploads with the caller's `GITHUB_TOKEN`, so the calling job grants `contents: write`:
 
 ```yaml

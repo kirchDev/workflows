@@ -11,16 +11,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 
-function workflowStep(name: string, file: string): string {
+function script(name: string, file = '_ci-rust.yml'): string {
   const step = readFileSync(`.github/workflows/${file}`, 'utf8')
     .split(`      - name: ${name}\n`)[1]
     ?.split('\n      - ')[0];
-  assert.ok(step, `Missing step: ${name}`);
-  return step;
-}
-
-function script(name: string, file = '_ci-rust.yml'): string {
-  const body = workflowStep(name, file).split('        run: |\n')[1];
+  const body = step?.split('        run: |\n')[1];
   assert.ok(body, `Missing script: ${name}`);
   return body
     .split('\n')
@@ -1297,161 +1292,7 @@ test('the landing waits for every expected check from the PR itself and never la
   );
 });
 
-test('release outputs select the exact manifest package and preserve root outputs', () => {
-  const { root, cli, sibling } = JSON.parse(
-    readFileSync('fixtures/release-please/manifest-outputs.json', 'utf8')
-  ) as Record<'root' | 'cli' | 'sibling', Record<string, string>>;
-  const dir = mkdtempSync(join(tmpdir(), 'workflow-release-outputs-'));
-  const output = join(dir, 'output');
-  const command = script(
-    'Select package release outputs',
-    '_release-please.yml'
-  );
-  const selector = workflowStep(
-    'Select package release outputs',
-    '_release-please.yml'
-  );
-  assert.doesNotMatch(selector, /toJSON|--body|--path\b/i);
-  assert.match(selector, /^        shell: python3 \{0\}$/m);
-  assert.match(
-    selector,
-    /PATH_CREATED: .*outputs\[format\('\{0\}--release_created', inputs\.package-path\)\]/
-  );
-  assert.match(
-    selector,
-    /PATH_TAG: .*outputs\[format\('\{0\}--tag_name', inputs\.package-path\)\]/
-  );
-  assert.match(
-    selector,
-    /PATHS_RELEASED: \$\{\{ steps\.release\.outputs\.paths_released \}\}/
-  );
-  const simultaneous = (...components: Record<string, string>[]) => ({
-    ...Object.assign({}, ...components),
-    paths_released: JSON.stringify(
-      components.flatMap((component) => JSON.parse(component.paths_released))
-    )
-  });
-  const check = (
-    path: string | undefined,
-    releases: Record<string, string>,
-    expectedFlag: string,
-    expectedTag = ''
-  ) => {
-    writeFileSync(output, '');
-    // The runner overwrites case-insensitive output keys in emission order.
-    const outputs = new Map(
-      Object.entries(releases).map(([key, value]) => [key.toLowerCase(), value])
-    );
-    const lookup = (key: string) =>
-      outputs.get(`${path}--${key}`.toLowerCase()) ?? '';
-    const run = spawnSync('python3', ['-c', command], {
-      env: {
-        ...process.env,
-        PACKAGE_PATH: path,
-        ROOT_CREATED: releases.release_created ?? '',
-        ROOT_TAG: releases.tag_name ?? '',
-        PATHS_RELEASED: releases.paths_released ?? '',
-        PATH_CREATED: lookup('release_created'),
-        PATH_TAG: lookup('tag_name'),
-        GITHUB_OUTPUT: output
-      },
-      encoding: 'utf8'
-    });
-    assert.equal(run.status, 0, run.stderr);
-    assert.equal(
-      readFileSync(output, 'utf8'),
-      `release-created=${expectedFlag}\ntag-name=${expectedTag}\n`
-    );
-  };
-  try {
-    for (const path of [undefined, '', '.']) {
-      check(path, root, 'true', 'v4.0.0');
-      check(path, simultaneous(root, cli), 'true', 'v4.0.0');
-      check(path, cli, '');
-      check(path, { release_created: 'false' }, 'false');
-    }
-    check('crates/cli', cli, 'true', 'cli-v2.1.0-beta.3');
-    check('crates/cli', sibling, 'false');
-    check('crates/cli', root, 'false');
-    check('crates/cl', cli, 'false');
-    check('crates/CLI', cli, 'false');
-    const upper = {
-      paths_released: '["crates/CLI"]',
-      'crates/CLI--tag_name': 'upper-v1.0.0',
-      'crates/CLI--release_created': 'true'
-    };
-    check('crates/CLI', upper, 'true', 'upper-v1.0.0');
-    for (const releases of [
-      simultaneous(cli, upper),
-      simultaneous(upper, cli)
-    ]) {
-      check('crates/cli', releases, 'false');
-      check('crates/CLI', releases, 'false');
-      check(
-        'crates/cli-extra',
-        simultaneous(releases, sibling),
-        'true',
-        'cli-extra-v3.0.0'
-      );
-    }
-    check(
-      'crates/cli',
-      {
-        ...simultaneous(cli, sibling),
-        'crates/cli-extra--body': 'x'.repeat(256 * 1024)
-      },
-      'true',
-      'cli-v2.1.0-beta.3'
-    );
-    check(
-      'crates/cli',
-      simultaneous(sibling, cli),
-      'true',
-      'cli-v2.1.0-beta.3'
-    );
-    check(
-      'crates/cli-extra',
-      simultaneous(cli, sibling),
-      'true',
-      'cli-extra-v3.0.0'
-    );
-    check(
-      'crates/cli',
-      simultaneous(sibling, cli, root),
-      'true',
-      'cli-v2.1.0-beta.3'
-    );
-    check(
-      'crates/cli',
-      { releases_created: 'false', paths_released: '[]' },
-      'false'
-    );
-    check(
-      'crates/cli',
-      { ...cli, 'crates/cli--release_created': 'false' },
-      'false'
-    );
-    check('crates/cli', { ...cli, 'crates/cli--tag_name': '' }, 'false');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
 test("a release deletes only the released PR's own branch, never by prefix", () => {
-  const probe = workflowStep(
-    'Check whether release outputs fit branch cleanup',
-    '_release-please.yml'
-  );
-  const cleanup = workflowStep(
-    "Delete the released PR's branch",
-    '_release-please.yml'
-  );
-  assert.match(probe, /^        continue-on-error: true$/m);
-  assert.match(cleanup, /^        continue-on-error: true$/m);
-  assert.match(
-    cleanup,
-    /OUTPUTS: .*steps\.cleanup-input\.outcome == 'success' && toJSON\(steps\.release\.outputs\)/
-  );
   const fake = [
     '#!/usr/bin/env bash',
     'set -euo pipefail',
