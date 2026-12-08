@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.23.0](https://github.com/kirchDev/workflows/compare/v0.22.0...v0.23.0) (2026-12-08)
+
+
+### Features
+
+* **ci-laravel:** add optional MySQL and MariaDB runs ([#124](https://github.com/kirchDev/workflows/issues/124)) ([ebde421](https://github.com/kirchDev/workflows/commit/ebde42117914992fcf367be179258143042c7280))
+* **release-please:** expose release outputs for a selected package ([#117](https://github.com/kirchDev/workflows/issues/117)) ([4e4eef4](https://github.com/kirchDev/workflows/commit/4e4eef478d169cc2e9ffe05ffb3ef0e90e57b72d))
+
+
+### Reverts
+
+* **release-please:** remove the unreleased package selector ([#121](https://github.com/kirchDev/workflows/issues/121)) ([e9c48c6](https://github.com/kirchDev/workflows/commit/e9c48c63df65d06c8413d3c6cedc4b313a64c4e5))
+
 ## [0.22.0](https://github.com/kirchDev/workflows/compare/v0.21.0...v0.22.0) (2026-12-04)
 
 
