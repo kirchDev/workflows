@@ -2449,6 +2449,69 @@ test('owned files are checked only on pull requests into the integration branch,
   );
 });
 
+test('MySQL and MariaDB runs are separate opt-ins, checked over TCP and judged by the Gate', () => {
+  const body = readFileSync('.github/workflows/_ci-laravel.yml', 'utf8');
+  const job = (name: string) => {
+    const source = body
+      .split(`\n  ${name}:\n`)[1]
+      ?.split(/\n  (?=[\w-]+:\n)/u)[0];
+    assert.ok(source, `Missing job: ${name}`);
+    return source;
+  };
+  const needs = job('gate')
+    .match(/^    needs:\s*\[([^\]]+)\]/mu)![1]!
+    .split(',')
+    .map((name) => name.trim());
+
+  for (const database of ['mysql', 'mariadb']) {
+    assert.match(
+      body,
+      new RegExp(
+        `^      ${database}:\\n(?:        .+\\n)*?        type: boolean\\n        default: false$`,
+        'mu'
+      )
+    );
+    const run = job(`test-${database}`);
+    const condition = run.match(/^    if: (.+)$/mu)?.[1];
+    assert.ok(condition, `Missing if: on test-${database}`);
+    for (const mysql of [false, true])
+      for (const mariadb of [false, true]) {
+        const inputs = { mysql, mariadb };
+        assert.equal(
+          evaluate(condition, { inputs }),
+          inputs[database as keyof typeof inputs],
+          `test-${database} with ${JSON.stringify(inputs)}`
+        );
+      }
+    assert.ok(run.includes(`      DB_CONNECTION: ${database}\n`));
+    // The image's temporary init server answers on the socket only.
+    assert.match(run, /--health-cmd "[^"]* -h 127\.0\.0\.1 [^"]*"/u);
+    assert.ok(needs.includes(`test-${database}`));
+  }
+
+  for (const result of ['success', 'skipped', 'failure', 'cancelled']) {
+    const run = spawnSync(
+      'bash',
+      [
+        '-c',
+        script(
+          'Every job must have succeeded or been skipped',
+          '_ci-laravel.yml'
+        )
+      ],
+      {
+        env: { ...process.env, RESULTS: `success ${result}` },
+        encoding: 'utf8'
+      }
+    );
+    assert.equal(
+      run.status,
+      ['success', 'skipped'].includes(result) ? 0 : 1,
+      run.stderr
+    );
+  }
+});
+
 const PUBLISH_RUST = '_publish-rust-binaries.yml';
 
 function publishRustRun(
