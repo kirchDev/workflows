@@ -3,13 +3,13 @@
 name: CI Laravel (reusable)
 
 # Reusable body for the Laravel packages: Pest across a PHP × Laravel matrix,
-# a PostgreSQL run, coverage with a gate, and Pint. The caller carries the
-# trigger. See README → CI for the stub.
+# a PostgreSQL run, optional MySQL and MariaDB runs, coverage with a gate, and
+# Pint. The caller carries the trigger. See README → CI for the stub.
 #
 # THE MATRIX IS THE ONE THING THIS CANNOT DERIVE. Which PHP and Laravel versions
 # a package supports is a decision recorded in its composer.json constraints,
-# not a fact readable from the repo — so it is an input, and the only one that
-# describes what to run rather than whether to run it.
+# not a fact readable from the repo — so it is an input. The same holds for
+# `mysql` and `mariadb`: whether a package supports them is its own decision.
 #
 # A MATRIX HERE, unlike in `_ci-check.yml`, earns its overhead: each cell runs
 # for minutes, they are genuinely independent, and `test` deserves to be a
@@ -70,6 +70,16 @@ on:
         required: false
         type: string
         default: testing
+      mysql:
+        description: Also run Pest once against MySQL, for a package that supports it.
+        required: false
+        type: boolean
+        default: false
+      mariadb:
+        description: Also run Pest once against MariaDB, for a package that supports it.
+        required: false
+        type: boolean
+        default: false
       extensions:
         description: PHP extensions for the SQLite runs.
         required: false
@@ -228,6 +238,133 @@ jobs:
       - name: Run Pest
         run: composer test
 
+  test-mysql:
+    name: Pest (MySQL)
+    if: inputs.mysql
+    runs-on: ${{ inputs.heavy-runner || inputs.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    # No collation is set: the image's default is what a package meets in use.
+    #
+    # `-h 127.0.0.1` KEEPS THE HEALTH CHECK OFF THE SOCKET. While the image
+    # initialises, a temporary server answers there but not over TCP, so a socket
+    # check would start the tests just before that server shuts down.
+    #
+    # The data directory is on tmpfs because a suite that rebuilds its schema for
+    # every test spends most of its time waiting for the disk.
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: testing
+          MYSQL_USER: testing
+          MYSQL_PASSWORD: testing
+          MYSQL_ROOT_PASSWORD: testing
+        ports:
+          - 3306:3306
+        options: >-
+          --tmpfs /var/lib/mysql
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -utesting -ptesting"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: testing
+      DB_USERNAME: testing
+      DB_PASSWORD: testing
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: ${{ inputs.coverage-php }}
+          extensions: dom, curl, libxml, mbstring, zip, pdo, pdo_mysql
+          coverage: none
+
+      - name: Cache Composer downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.composer/cache/files
+          key: ${{ runner.os }}-composer-mysql-${{ hashFiles('composer.json') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-mysql-
+
+      - name: Install Composer dependencies
+        run: composer update --prefer-dist --no-progress
+
+      - name: Run Pest
+        run: composer test
+
+  test-mariadb:
+    name: Pest (MariaDB)
+    if: inputs.mariadb
+    runs-on: ${{ inputs.heavy-runner || inputs.runner }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+
+    # Collation, health check and tmpfs as in `test-mysql`.
+    services:
+      mariadb:
+        image: mariadb:11.8
+        env:
+          MARIADB_DATABASE: testing
+          MARIADB_USER: testing
+          MARIADB_PASSWORD: testing
+          MARIADB_ROOT_PASSWORD: testing
+        ports:
+          - 3306:3306
+        options: >-
+          --tmpfs /var/lib/mysql
+          --health-cmd "mariadb-admin ping -h 127.0.0.1 -utesting -ptesting"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      DB_CONNECTION: mariadb
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: testing
+      DB_USERNAME: testing
+      DB_PASSWORD: testing
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: ${{ inputs.coverage-php }}
+          extensions: dom, curl, libxml, mbstring, zip, pdo, pdo_mysql
+          coverage: none
+
+      - name: Cache Composer downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.composer/cache/files
+          key: ${{ runner.os }}-composer-mariadb-${{ hashFiles('composer.json') }}
+          restore-keys: |
+            ${{ runner.os }}-composer-mariadb-
+
+      - name: Install Composer dependencies
+        run: composer update --prefer-dist --no-progress
+
+      - name: Run Pest
+        run: composer test
+
   coverage:
     name: Coverage (PCOV)
     runs-on: ${{ inputs.heavy-runner || inputs.runner }}
@@ -358,7 +495,16 @@ jobs:
   # required check: nothing here relies on the answer.
   gate:
     name: Gate
-    needs: [test, test-pgsql, coverage, static-analysis, lint]
+    needs:
+      [
+        test,
+        test-pgsql,
+        test-mysql,
+        test-mariadb,
+        coverage,
+        static-analysis,
+        lint
+      ]
     # `!cancelled()` RATHER THAN `always()`, and the difference is not cosmetic.
     # Under `always()` this job still runs while concurrency is cancelling the run
     # around it, sees `cancelled` in the results and reports a FAILURE — turning a

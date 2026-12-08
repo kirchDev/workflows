@@ -87,7 +87,7 @@ The queue bodies derive the integration branch differently: `_queue-branch.yml` 
 
 ## CI
 
-- CI is **bodies-as-jobs** the caller composes ([ADR-0004](docs/99.adr/0004-compose-ci-from-bodies-that-are-jobs.md)). Inputs state what a body cannot know (which PHP versions), never which parts to skip.
+- CI is **bodies-as-jobs** the caller composes ([ADR-0004](docs/99.adr/0004-compose-ci-from-bodies-that-are-jobs.md)). Inputs state what a body cannot know (which PHP versions, whether a package supports MySQL or MariaDB), never which parts to skip.
 - CI bodies: `_ci-check`, `_ci-node`, `_ci-laravel`, `_ci-go`, `_ci-rust`, `_ci-gradle`, `_ci-tofu`, `_ci-e2e`, `_ci-lighthouse`, `_coverage`, `_release-owned-files` (refuses `dev` edits to what release-please writes; override label `release-please: override`); around them `_verified` / `_record-verified` (tree-hash markers) and `_detect-changes` / `_record-area-fingerprints`.
 - `_ci-check.yml` runs one job with one step per task and runs every task before failing ([ADR-0007](docs/99.adr/0007-run-the-gate-as-one-job-with-a-step-per-check.md)). The tasks come from the repo's `check` script: split on `&&`, bare `pnpm <task>` calls expanded recursively. A nested script is split only when every part is such a call, else it runs whole as one task; a gate script with any other part fails with `::error::` naming each one. It hands out **no credential** — a check needing a token stays a job beside the caller.
 - `_detect-changes.yml`'s fingerprint job carries **no `permissions:` block** on purpose: a block is validated at startup for every caller.
