@@ -80,7 +80,7 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 | `_detect-changes.yml`     | Which parts a PR touched — outputs `changes`             | ✅ reusable |
 | `_record-area-fingerprints.yml` | Marks areas green by content fingerprint, as commit statuses | ✅ reusable |
 | `_ci-node.yml`            | typecheck, test, build for Node libraries                | ✅ reusable |
-| `_ci-laravel.yml`         | Pest across PHP × Laravel, PostgreSQL, PCOV, Pint        | ✅ reusable |
+| `_ci-laravel.yml`         | Pest across PHP × Laravel, PostgreSQL, optional MySQL and MariaDB, PCOV, Pint | ✅ reusable |
 | `_ci-go.yml`              | gofmt, vet, golangci-lint, build, unit + acceptance      | ✅ reusable |
 | `_ci-tofu.yml`            | fmt, validate, tflint, trivy for OpenTofu                | ✅ reusable |
 | `_ci-e2e.yml`             | Playwright against a real backend, with browser cache    | ✅ reusable |
@@ -472,7 +472,7 @@ So a repo that needs a body plus one extra step writes its own job instead of fo
 </details>
 
 <details>
-<summary>Monorepo inputs, Rust toolchains and Gradle projects</summary>
+<summary>Monorepo inputs, Rust toolchains, Gradle projects and Laravel databases</summary>
 
 ### Monorepo checks and caches
 
@@ -534,6 +534,22 @@ runs may write the cache; fork PRs only read. Trigger a caller on the integratio
 branch to populate caches for new PRs. The body preserves failed test reports and
 reports a stable `Gate`; `gradle-smoke.yml` exercises it against a pinned wrapper
 and a minimal fixture on every PR and integration push.
+
+### Laravel databases
+
+`_ci-laravel.yml` always runs the suite on SQLite and PostgreSQL. A package that
+also supports MySQL or MariaDB switches each on separately:
+
+```yaml
+    with:
+      mysql: true # MySQL 8.4
+      mariadb: true # MariaDB 11.8
+```
+
+Each adds one `composer test` run on the `coverage-php` version, with
+`DB_CONNECTION` set to `mysql` or `mariadb`, the database's default collation and
+its data directory in memory. A failing run fails the `Gate`; one left off, which is
+the default, is skipped and passes.
 
 </details>
 
