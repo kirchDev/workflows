@@ -41,25 +41,19 @@
   },
   "work": {
     "tracker": "github",
-    "branch": "branch:dev",
     "labels": {
-      "ready": "ai: ready",
-      "working": "ai: working",
-      "reviewRequested": "ai: review requested",
-      "reviewing": "ai: reviewing",
-      "changesRequested": "ai: changes requested",
-      "needsHuman": "ai: needs human",
-      "done": "ai: done",
-      "blocked": "ai: blocked",
-      "repo": false,
-      "needsTriage": "needs triage"
+      "repo": false
     },
     "priorityLabels": [
       "priority: urgent",
       "priority: high",
       "priority: medium",
       "priority: low"
-    ]
+    ],
+    "parallel": true,
+    "refine": {
+      "append": true
+    }
   },
   "profiles": {
     "fleet": {
@@ -77,5 +71,8 @@
         "queueBranch": true
       }
     }
+  },
+  "maintainRepo": {
+    "schedule": true
   }
 }
