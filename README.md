@@ -68,7 +68,7 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 | `_fast-forward-queue.yml` | Lands the queue onto the integration branch             | ✅ reusable |
 | `_codeql.yml`             | CodeQL analysis                                         | ✅ reusable |
 | `_release-please.yml`     | Release PRs and tags                                    | ✅ reusable |
-| `_release-owned-files.yml` | Refuses `dev` edits to what release-please writes on `main` | ✅ reusable |
+| `_release-owned-files.yml` | Refuses `dev` edits to files owned by bumpthis or release-please | ✅ reusable |
 | `_publish-npm.yml`        | npm publish — stable from the tag, prerelease from a branch | ✅ reusable |
 | `_publish-goreleaser.yml` | Signed Terraform provider artifacts                     | ✅ reusable |
 | `_publish-rust-binaries.yml` | Static Linux binaries of a Rust CLI, with SHA-256 checksums, on its release | ✅ reusable |
@@ -271,7 +271,10 @@ The binaries are static musl builds, so they run in any container and on any run
 >       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 > ```
 
-**What release-please writes on `main` stays off `dev`.** A `dev`-side edit to the version or the top of the changelog conflicts in a later promotion PR, far from the change that caused it. `_release-owned-files.yml` fails a pull request into `dev` that modifies or deletes such a file; adding a missing one passes, so onboarding release-please on `dev` still works. The file list is derived from the base branch's `release-please-config.json` and manifest — the manifest, each package's changelog, the version files its `release-type` writes (as every strategy of release-please 17.6.0 writes them, and only the version where the file holds more, so a dependency update passes — a Cargo dependency only where it has a `path`, as release-please rewrites no registry one) and every `extra-files` entry. Not covered: `java-yoshi-mono-repo`'s `librarian.yaml`, `php-yoshi`'s client entry file, and what a workspace plugin writes beyond its strategy. A repo without a config passes.
+**Release-owned files stay off `dev`.** A `dev`-side edit to the version or the top of the changelog can conflict in a later promotion PR. `_release-owned-files.yml` fails a pull request into `dev` that modifies or deletes release-owned content. Adding a missing file passes so a repo can onboard its release tool on `dev`.
+
+- **bumpthis** uses the base branch's `bumpthis.toml`, `bumpthis.yaml` or `bumpthis.json`. It protects configured changelogs, version files and marker files, with `CHANGELOG.md` as the default at each component root. A repo without named components uses its root. If the check cannot resolve a version selector, it protects the whole file. Multiple native configs or an unreadable config fail the check.
+- **release-please** uses the base branch's config and manifest when there is no native bumpthis config. It protects the manifest, each package's changelog, the versions its release strategy writes and its `extra-files` entries. The guard follows release-please 17.6.0, with gaps for `java-yoshi-mono-repo`'s `librarian.yaml`, `php-yoshi`'s client entry file and extra writes by workspace plugins. A repo without release configuration passes.
 
 ```yaml
 on:

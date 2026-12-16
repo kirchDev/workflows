@@ -1462,7 +1462,7 @@ function ownedFiles(base: Tree, head: Tree, labels: string[] = []) {
       [
         '-c',
         script(
-          'Refuse edits to release-please-owned files',
+          'Refuse edits to release-owned files',
           '_release-owned-files.yml'
         )
       ],
@@ -1473,6 +1473,7 @@ function ownedFiles(base: Tree, head: Tree, labels: string[] = []) {
           GIT_CONFIG_GLOBAL: '/dev/null',
           CONFIG_FILE: 'release-please-config.json',
           MANIFEST_FILE: '.release-please-manifest.json',
+          PARSER_ROOT: process.cwd(),
           LABELS: JSON.stringify(labels)
         },
         encoding: 'utf8'
@@ -1531,6 +1532,147 @@ test('a repo without a release-please config passes whatever it changes', () => 
   );
   assert.equal(run.status, 0, run.log);
   assert.doesNotMatch(run.log, /::error/);
+});
+
+test('bumpthis protects the default changelog from the base configuration', () => {
+  const run = ownedFiles(
+    { 'bumpthis.json': '{}', 'CHANGELOG.md': '# Changelog\n' },
+    { 'bumpthis.json': null, 'CHANGELOG.md': '# Edited\n' }
+  );
+  assert.equal(run.status, 1, run.log);
+  assert.match(run.log, /::error file=CHANGELOG\.md::/);
+});
+
+test('bumpthis derives custom and component-default changelogs in every format', () => {
+  const configs = {
+    'bumpthis.toml':
+      '[components.web]\npath = "apps/web"\n[components.cli]\n[changelog-files]\nweb = "docs/WEB.md"\n',
+    'bumpthis.yaml':
+      'components:\n  web: {path: apps/web}\n  cli: {}\nchangelog-files:\n  web: docs/WEB.md\n',
+    'bumpthis.json':
+      '{"components":{"web":{"path":"apps/web"},"cli":{}},"changelog-files":{"web":"docs/WEB.md"}}'
+  };
+  for (const [file, config] of Object.entries(configs)) {
+    const run = ownedFiles(
+      {
+        [file]: config,
+        'apps/web/CHANGELOG.md': '# Unused\n',
+        'cli/CHANGELOG.md': '# Changelog\n',
+        'docs/WEB.md': '# Web\n'
+      },
+      {
+        'apps/web/CHANGELOG.md': '# Edited\n',
+        'cli/CHANGELOG.md': '# Edited\n',
+        'docs/WEB.md': '# Edited\n'
+      }
+    );
+    assert.equal(run.status, 1, run.log);
+    assert.match(run.log, /::error file=cli\/CHANGELOG\.md::/);
+    assert.match(run.log, /::error file=docs\/WEB\.md::/);
+    assert.doesNotMatch(run.log, /::error file=apps\/web\/CHANGELOG\.md::/);
+  }
+});
+
+test('bumpthis protects the selected version field and allows dependency edits', () => {
+  const base = {
+    'bumpthis.json':
+      '{"version-files":[{"path":"package.json","updater":"json","key":"$.version"}]}',
+    'package.json': '{"version":"1.0.0","dependencies":{"lib":"^1"}}',
+    'package-lock.json': '{"version":"1.0.0"}'
+  };
+  const version = ownedFiles(base, {
+    'package.json': '{"version":"2.0.0","dependencies":{"lib":"^1"}}'
+  });
+  assert.equal(version.status, 1, version.log);
+  assert.match(version.log, /::error file=package\.json::/);
+
+  const dependency = ownedFiles(base, {
+    'package.json': '{"version":"1.0.0","dependencies":{"lib":"^2"}}',
+    'package-lock.json': '{"version":"2.0.0"}'
+  });
+  assert.equal(dependency.status, 0, dependency.log);
+});
+
+test('bumpthis guards declared version markers with the existing override label', () => {
+  const base = {
+    'bumpthis.toml':
+      '[version-markers]\n"example.js" = ["// release version"]\n',
+    'example.js':
+      'const version = "1.0.0"; // release version\nlet name = "a";\n'
+  };
+  const change = {
+    'example.js':
+      'const version = "2.0.0"; // release version\nlet name = "a";\n'
+  };
+  const rejected = ownedFiles(base, change);
+  assert.equal(rejected.status, 1, rejected.log);
+  assert.match(rejected.log, /::error file=example\.js::/);
+
+  const allowed = ownedFiles(base, change, ['release-please: override']);
+  assert.equal(allowed.status, 0, allowed.log);
+  assert.match(allowed.log, /::warning file=example\.js::/);
+
+  const unrelated = ownedFiles(base, {
+    'example.js':
+      'const version = "1.0.0"; // release version\nlet name = "b";\n'
+  });
+  assert.equal(unrelated.status, 0, unrelated.log);
+});
+
+test('bumpthis protects the whole file when the version selector cannot be followed', () => {
+  for (const key of ['$.missing', '$.packages[?@.name == "app"].version']) {
+    const config = JSON.stringify({
+      'version-files': [{ path: 'package.json', updater: 'json', key }]
+    });
+    const run = ownedFiles(
+      { 'bumpthis.json': config, 'package.json': '{"name":"app"}' },
+      { 'package.json': '{"name":"renamed"}' }
+    );
+    assert.equal(run.status, 1, run.log);
+    assert.match(run.log, /::error file=package\.json::/);
+  }
+});
+
+test('bumpthis rejects malformed or multiple native configs even with the override', () => {
+  for (const [file, invalid] of [
+    ['bumpthis.toml', 'draft = invalid'],
+    ['bumpthis.yaml', 'version-files: ['],
+    ['bumpthis.json', '{"version-files":{}}']
+  ]) {
+    const run = ownedFiles({ [file]: invalid }, { [file]: null }, [
+      'release-please: override'
+    ]);
+    assert.equal(run.status, 1, run.log);
+    assert.ok(run.log.includes(`::error file=${file}::`), run.log);
+  }
+  const multiple = ownedFiles(
+    { 'bumpthis.toml': 'draft = true', 'bumpthis.yaml': '{}' },
+    { 'bumpthis.toml': null }
+  );
+  assert.equal(multiple.status, 1, multiple.log);
+  assert.match(multiple.log, /::error.*bumpthis\.toml.*bumpthis\.yaml/);
+});
+
+test('the base bumpthis config takes precedence over release-please during migration', () => {
+  const run = ownedFiles(
+    {
+      ...RELEASE_BASE,
+      'bumpthis.json': '{"changelog-files":{".":"NEWS.md"}}',
+      'NEWS.md': '# News\n'
+    },
+    {
+      'bumpthis.json': null,
+      'NEWS.md': '# Edited\n',
+      'CHANGELOG.md': '# Edited\n',
+      '.release-please-manifest.json': '{".":"2.0.0"}'
+    }
+  );
+  assert.equal(run.status, 1, run.log);
+  assert.match(run.log, /::error file=NEWS\.md::/);
+  assert.doesNotMatch(
+    run.log,
+    /::error file=(CHANGELOG\.md|\.release-please-manifest\.json)::/
+  );
 });
 
 test('the owned files are derived from the release-please config and manifest', () => {

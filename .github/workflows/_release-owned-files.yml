@@ -2,13 +2,13 @@
 
 name: Release-owned files (reusable)
 
-# Reusable body for every repo that releases with release-please and integrates
+# Reusable body for repos that release with bumpthis or release-please and integrate
 # on `dev` — Node, Rust, Go, PHP alike. The caller carries the `pull_request`
 # trigger, with `labeled` and `unlabeled` among its types; see README →
 # Releases for the stub. Require `<caller-job> / Gate`.
 #
-# WHY THIS EXISTS. release-please writes the version, the manifest and the
-# changelog on `main` only, and promotion runs one way, `dev` → `main`. As long
+# WHY THIS EXISTS. The release tool writes the version and changelog on `main`
+# only, and promotion runs one way, `dev` → `main`. As long
 # as `dev` never touches those files, a promotion cannot conflict on them: after
 # each promotion `dev` is an ancestor of `main` and identical to the merge base
 # for every one of them. The first `dev`-side edit to the version line or the
@@ -83,7 +83,11 @@ name: Release-owned files (reusable)
 # Paths follow release-please: relative to the package, or to the repo root
 # with a leading `/`. A repo without a config passes.
 #
-# ADDING A MISSING FILE PASSES — that is how release-please is onboarded on
+# A native bumpthis config on the base branch takes precedence. It supplies
+# changelog destinations, version files and marker files. A selector the
+# check cannot resolve falls back to protecting the whole file.
+#
+# ADDING A MISSING FILE PASSES — that is how a release tool is onboarded on
 # `dev`. Modifying or deleting an existing one fails, unless the pull request
 # carries the `release-please: override` label, which keeps a deliberate
 # exception visible on the PR instead of hiding it in a ruleset bypass. This
@@ -142,6 +146,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
+          path: target
 
       # Node of our own choosing, not whatever the runner image ships: the
       # callers include Rust and Go repos, and Blacksmith's image is not
@@ -150,13 +155,45 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Detect bumpthis on the base branch
+        id: bumpthis
+        working-directory: target
+        run: |
+          set -euo pipefail
+          configs=$(git ls-tree --name-only HEAD^1 -- bumpthis.toml bumpthis.yaml bumpthis.json)
+          if [[ -n "$configs" ]]; then
+            echo 'present=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      # Use the reusable workflow revision, never dependencies from the PR.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.bumpthis.outputs.present == 'true'
+        with:
+          # actionlint 1.7.12 predates the workflow_* properties on job.
+          repository: ${{ fromJSON(toJSON(job)).workflow_repository }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          persist-credentials: false
+          path: workflow-source
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        if: steps.bumpthis.outputs.present == 'true'
+        with:
+          package_json_file: workflow-source/package.json
+
+      - name: Install bumpthis configuration parsers
+        if: steps.bumpthis.outputs.present == 'true'
+        working-directory: workflow-source
+        run: pnpm install --frozen-lockfile --prod --ignore-scripts
+
       # THE LABEL IS READ OFF THE EVENT, so the caller's trigger must list
       # `labeled` and `unlabeled`: a re-run replays the payload it started with.
-      - name: Refuse edits to release-please-owned files
+      - name: Refuse edits to release-owned files
+        working-directory: target
         env:
           CONFIG_FILE: ${{ inputs.config-file }}
           MANIFEST_FILE: ${{ inputs.manifest-file }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
+          PARSER_ROOT: ${{ github.workspace }}/workflow-source
         run: |
           set -euo pipefail
           node -e '
@@ -182,17 +219,41 @@ jobs:
             const data = (text) => String(text).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
             const property = (text) => data(text).replace(/:/g, "%3A").replace(/,/g, "%2C");
 
-            const configText = show(BASE, CONFIG_FILE);
-            if (configText === null) {
+            const bumpthisFiles = git("ls-tree", BASE, "--", "bumpthis.toml", "bumpthis.yaml", "bumpthis.json").trimEnd().split("\n").filter(Boolean);
+            const [bumpthisMode, , , bumpthisConfig] = bumpthisFiles[0]?.split(/\s+/) ?? [];
+            const releaseTool = bumpthisConfig ? "bumpthis" : "release-please";
+            const configFile = bumpthisConfig ?? CONFIG_FILE;
+            const configText = show(BASE, configFile);
+            if (!bumpthisConfig && configText === null) {
               console.log(`No ${CONFIG_FILE} on the base branch: release-please owns no file here.`);
               process.exit(0);
             }
+            const configError = (reason) => {
+              console.log(`::error file=${property(configFile)}::${data(`${configFile} on the base branch: ${reason}`)}`);
+              process.exit(1);
+            };
+            const parser = (format) => {
+              if (format === "json") return JSON.parse;
+              const load = require("node:module").createRequire(path.join(process.env.PARSER_ROOT, "package.json"));
+              if (format === "toml") return load("smol-toml").parse;
+              const { parseDocument } = load("yaml");
+              return (text) => {
+                const doc = parseDocument(text);
+                const error = doc.errors[0] ?? doc.warnings[0];
+                if (error) throw error;
+                return doc.toJS();
+              };
+            };
             let config;
             try {
-              config = JSON.parse(configText);
+              if (bumpthisFiles.length > 1)
+                throw new Error(`multiple bumpthis configuration files: ${bumpthisFiles.map((entry) => entry.split("\t")[1]).join(", ")}`);
+              if (bumpthisConfig && (!/^100(?:644|755)$/.test(bumpthisMode) || configText === null))
+                throw new Error("configuration must be a readable regular file");
+              config = (bumpthisConfig ? parser(path.extname(configFile).slice(1)) : JSON.parse)(configText);
             } catch (error) {
-              console.log(`::error file=${property(CONFIG_FILE)}::${data(`${CONFIG_FILE} on the base branch is not valid JSON, so the files release-please owns cannot be derived: ${error.message}`)}`);
-              process.exit(1);
+              if (!bumpthisConfig) configError(`not valid JSON, so the files release-please owns cannot be derived: ${error.message}`);
+              configError(`cannot derive files owned by ${releaseTool}: ${error.message}`);
             }
 
             // release-please resolves a file against its package, or against
@@ -445,7 +506,112 @@ jobs:
               return rule;
             };
 
-            own(path.normalize(MANIFEST_FILE), whole, "the manifest", "release-please records every released version there");
+            if (bumpthisConfig) {
+              const entries = (value, key) => {
+                if (value === null || typeof value !== "object" || Array.isArray(value)) configError(`${key} must be a table`);
+                return Object.entries(value);
+              };
+              const repoPath = (file, key, rootAllowed = false) => {
+                if (typeof file !== "string" || !file || file.startsWith("/") || /[\\\0]/.test(file) ||
+                  file.split("/").some((part) => part === ".." || part.toLowerCase() === ".git"))
+                  configError(`${key} must be a repository-relative path`);
+                const normalized = path.normalize(file).replace(/\/+$/, "");
+                if (!rootAllowed && normalized === ".") configError(`${key} must name a file`);
+                return normalized;
+              };
+              entries(config, "configuration");
+              const settingsFor = (key, fallback) => Object.hasOwn(config, key) ? config[key] : fallback;
+              const changelogs = new Map(entries(settingsFor("changelog-files", {}), "changelog-files"));
+              const components = entries(settingsFor("components", {}), "components");
+              for (const [component, settings] of components.length ? components : [[".", {}]]) {
+                entries(settings, `components.${component}`);
+                const root = repoPath(settings.path ?? component, `components.${component}.path`, true);
+                const changelog = changelogs.has(component)
+                  ? repoPath(changelogs.get(component), `changelog-files.${component}`)
+                  : path.join(root, "CHANGELOG.md");
+                own(changelog, whole, "the changelog", `bumpthis writes the changelog for "${component}" on release`);
+                changelogs.delete(component);
+              }
+              if (changelogs.size) configError(`unknown changelog component: ${[...changelogs.keys()].join(", ")}`);
+
+              const selected = (pick) => (text) => {
+                try {
+                  const value = pick(text);
+                  if (value !== undefined) return JSON.stringify(["selected", value]);
+                } catch {}
+                return JSON.stringify(["whole file", text]);
+              };
+              const structured = (format, key) => {
+                if (!key?.startsWith("$")) return whole;
+                const segments = [];
+                const segment = /\.([A-Za-z_$][\w$]*)|\[(?:(0|[1-9]\d*)|"([^"\\]*)"|\x27([^\x27\\]*)\x27)\]/y;
+                segment.lastIndex = 1;
+                while (segment.lastIndex < key.length) {
+                  const match = segment.exec(key);
+                  if (!match) return whole;
+                  segments.push(match[2] === undefined ? match[1] ?? match[3] ?? match[4] : Number(match[2]));
+                }
+                if (!segments.length) return whole;
+                const parseDocument = parser(format);
+                return selected((text) => {
+                  let value = parseDocument(text);
+                  for (const part of segments) {
+                    if (value === null || typeof value !== "object" || Array.isArray(value) !== (typeof part === "number") || !Object.hasOwn(value, part)) return;
+                    value = value[part];
+                  }
+                  if (typeof value === "string") return value;
+                });
+              };
+              const alternateScheme = (settings) => settings["version-scheme"] !== undefined && settings["version-scheme"] !== "semver";
+              const literalMarker = (keys) => {
+                if (!keys.length || alternateScheme(config) || components.some(([, settings]) => alternateScheme(settings))) return whole;
+                return selected((text) => {
+                  const versions = [];
+                  for (const key of keys) {
+                    const start = text.indexOf(key);
+                    if (!key.trim() || /[\r\n]/.test(key) || start < 0 || text.lastIndexOf(key) !== start) return;
+                    const prefix = text.slice(text.lastIndexOf("\n", start - 1) + 1, start);
+                    const candidates = prefix.split(/[^\p{L}\p{N}_.+-]/u)
+                      .filter((token) => /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(token));
+                    if (candidates.length !== 1) return;
+                    versions.push(candidates[0]);
+                  }
+                  return versions;
+                });
+              };
+
+              const versionMarkers = settingsFor("version-markers", {});
+              for (const [file, markers] of entries(versionMarkers, "version-markers")) {
+                const label = `version-markers.${file}`;
+                if (!Array.isArray(markers) || markers.some((marker) => typeof marker !== "string"))
+                  configError(`${label} must be an array of marker strings`);
+                own(repoPath(file, label), literalMarker(markers), "the marked version", "bumpthis declares version markers in it");
+              }
+
+              const versionFiles = settingsFor("version-files", []);
+              if (!Array.isArray(versionFiles)) configError("version-files must be an array");
+              for (const [index, entry] of versionFiles.entries()) {
+                const label = `version-files[${index}]`;
+                entries(entry, label);
+                const { path: file, updater, key } = entry;
+                if (typeof updater !== "string" || !updater || (key != null && typeof key !== "string"))
+                  configError(`${label} needs an updater and, when provided, a string key`);
+                let part = whole;
+                if (["json", "yaml", "toml"].includes(updater)) part = structured(updater, key);
+                if (updater === "marker" && key != null) part = literalMarker([key]);
+                const what = part === whole ? "the version file" : `the version at ${key}`;
+                const why = "bumpthis declares it as a version file";
+                if (typeof file === "string" && file.startsWith(":(glob)")) {
+                  repoPath(file.slice(7), `${label}.path`);
+                  for (const match of git("diff", "--name-only", "--no-renames", "--no-ext-diff", "-z", BASE, HEAD, "--", file).split("\0").filter(Boolean))
+                    own(match, part, what, why);
+                } else {
+                  own(repoPath(file, `${label}.path`), part, what, why);
+                }
+              }
+            } else {
+              own(path.normalize(MANIFEST_FILE), whole, "the manifest", "release-please records every released version there");
+            }
 
             // What each strategy of release-please v17.6.0 (the one the pinned
             // release-please-action bundles) writes besides the changelog.
@@ -484,7 +650,7 @@ jobs:
 
             const defaults = { ...config };
             delete defaults.packages;
-            for (const [pkg, settings] of Object.entries(config.packages ?? {})) {
+            for (const [pkg, settings] of Object.entries(bumpthisConfig ? {} : config.packages ?? {})) {
               const options = { ...defaults, ...settings };
               const type = options["release-type"] ?? "node";
               const label = `package "${pkg}" (release-type ${type})`;
@@ -673,7 +839,7 @@ jobs:
             }
 
             if (findings.size === 0) {
-              console.log(`No release-please-owned file changed (${owned.length} owned).`);
+              console.log(`No ${releaseTool}-owned file changed (${owned.length} owned).`);
               process.exit(0);
             }
 
@@ -685,7 +851,7 @@ jobs:
             for (const [file, finding] of findings) {
               const message = overridden
                 ? `${finding} Allowed by the "${OVERRIDE}" label.`
-                : `${finding} Edited here it conflicts with the next promotion into main, where release-please writes it. Revert the edit, or add the "${OVERRIDE}" label if it is deliberate — this check only reads labels, so create it in this repository first if it is missing: gh label create ${Q}${OVERRIDE}${Q}`;
+                : `${finding} Edited here it conflicts with the next promotion into main, where ${releaseTool} writes it. Revert the edit, or add the "${OVERRIDE}" label if it is deliberate — this check only reads labels, so create it in this repository first if it is missing: gh label create ${Q}${OVERRIDE}${Q}`;
               console.log(`::${overridden ? "warning" : "error"} file=${property(file)}::${data(message)}`);
             }
             process.exit(overridden ? 0 : 1);
