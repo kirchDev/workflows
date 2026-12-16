@@ -40,6 +40,10 @@
     "prepare": "husky",
     "check:workflows": "node --test scripts/workflow-contracts.test.ts"
   },
+  "dependencies": {
+    "smol-toml": "1.9.1",
+    "yaml": "2.9.1"
+  },
   "devDependencies": {
     "@commitlint/cli": "^21.2.4",
     "@commitlint/config-conventional": "^21.2.4",
