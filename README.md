@@ -121,7 +121,7 @@ The estate runs two branch flows, and `_promotion-pr.yml` detects which one it i
 **The branch topology is the configuration.** Creating a `stage` branch promotes a repo to the three-stage flow; deleting it demotes the repo back. Every repo keeps the same stub either way, which is what stops a second copied variant from existing.
 
 > [!TIP]
-> Mark the promotion PR ready and **merge it with a merge commit, never a squash**. Squashing collapses the individual `feat:`/`fix:` commits into the PR's own `chore:` title, and release-please then cuts nothing.
+> Mark the promotion PR ready and **use a merge commit** so the release workflow can read the individual release-worthy commits.
 
 If the topology changes while a promotion PR is open, the workflow warns on the run rather than retargeting a PR someone may already be reviewing. Retarget or close it by hand.
 
@@ -567,9 +567,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
 
 ## 🛣️ Versioning
 
-[Semantic Versioning](https://semver.org/) via [release-please](https://github.com/googleapis/release-please) — see [CHANGELOG.md](CHANGELOG.md).
+This repository uses [bumpthis](https://github.com/kirchDev/bumpthis) for [Semantic Versioning](https://semver.org/). Pushes to `main` prepare a release PR that updates the private `package.json` version and [CHANGELOG.md](CHANGELOG.md). Merging the release PR triggers publication.
 
-Here the tags are the interface: every caller pins one, so a release is never cosmetic and a tag is never moved or deleted once published.
+Callers pin the commit of an exact `vX.Y.Z` release tag. Those tags stay fixed after publication, and the moving `v0` alias tracks the latest stable 0.x release.
 
 ## 📄 License
 

@@ -1,7 +1,5 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 
-# Caller stub. The trigger names this repo's release branch; a repo that
-# publishes an artifact adds its own job gated on `release-created`.
 name: Release
 
 on:
@@ -10,15 +8,13 @@ on:
       - main
 
 jobs:
-  release-please:
-    name: Release Please
+  release:
+    name: Bumpthis release
     permissions:
-      contents: write
-      pull-requests: write
-    uses: ./.github/workflows/_release-please.yml
+      contents: read
+      pull-requests: read
+    uses: kirchDev/bumpthis/.github/workflows/reusable-release.yml@cafc688f4cbcf7c846bf9f1d3618b50c8e55f558 # bumpthis-v0.8.0
     with:
-      # This repo's tags ARE its interface — every caller pins one, and `@v0`
-      # has to keep meaning "the newest v0.x.y".
-      major-alias: true
+      cli-tag: bumpthis-v0.8.0
     secrets:
       BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
