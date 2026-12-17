@@ -40,13 +40,13 @@ A body runs in **every** calling repo. Before changing one, ask what a repo on a
 
 ## Releases
 
-- release-please (`release-please-config.json`, `.release-please-manifest.json`, `release.yml` on `main`) cuts the tags callers pin, so a release here is never cosmetic. Only `feat`/`fix` cut one.
-- `release-type: node` bumps a private, never-published `package.json`. `simple` would be defensible too; switching after callers pinned tags is not.
-- `_release-please.yml`'s `major-alias` (moving `v<major>`) is **off by default**: only this repo and `coverage-report` have tag-pinning consumers, and for the Terraform providers a non-semver `v1` tag is a hazard in the Registry.
+- On pushes to `main`, `release.yml` calls bumpthis to prepare a release PR or publish the release from a merged release PR. Bumpthis uses the latest reachable stable tag as its baseline. Exact `vX.Y.Z` release tags stay fixed and the moving `v0` alias tracks the latest stable 0.x release.
+- Below 1.0, breaking changes and `feat` select a minor bump. `fix`, `perf` and standalone `revert` select a patch bump. `bumpthis.toml` declares `dev` as the integration branch and the private `package.json` version as release-owned. The release PR also updates the root `CHANGELOG.md`.
+- For callers using `_release-please.yml`, `major-alias` (moving `v<major>`) is **off by default**. For the Terraform providers a non-semver `v1` tag is a hazard in the Registry.
 
 ## Branching
 
-`dev` is the integration branch: branch off `dev`, PR into `dev`, promote `dev` → `main`; release-please releases from `main`. `promotion-pr.yml` keeps a rolling draft promotion PR open. **Merge it with a merge commit, never a squash** — a squash leaves only the PR's `chore:` title and release-please cuts no tag.
+`dev` is the integration branch. Branch off `dev`, PR into `dev`, and promote `dev` → `main`. `promotion-pr.yml` keeps a rolling draft promotion PR open. **Use a merge commit** so bumpthis can read the individual release-worthy commits on `main`.
 
 `ci.yml` and `codeql.yml` list both `main` and `dev` in their pull-request branch filters; without `dev`, PRs into `dev` (Dependabot's included) run no CI.
 
@@ -70,7 +70,7 @@ Bodies contain **Bitwarden secret ids** (`df8b447a-…`): vault identifiers, not
 
 A **body** is `.github/workflows/_<name>.yml`, triggered only by `on: workflow_call`. A **stub** is `.github/workflows/<name>.yml` in the calling repo: it carries the real trigger and only `uses:` the body.
 
-This repo's stubs carry the same filenames and call by local path (`./.github/workflows/_<name>.yml`), so a broken body fails here first. Self-stubs exist for `_ci-check`, `_ci-gradle` (`gradle-smoke.yml` over `fixtures/gradle`), `_codeql`, `_fast-forward-queue`, `_promotion-pr`, `_queue-branch`, `_release-owned-files`, `_release-please` and `_skills-update`. Every other body first runs in a calling repo.
+This repo's stubs carry the same filenames and call by local path (`./.github/workflows/_<name>.yml`), so a broken body fails here first. Self-stubs exist for `_ci-check`, `_ci-gradle` (`gradle-smoke.yml` over `fixtures/gradle`), `_codeql`, `_fast-forward-queue`, `_promotion-pr`, `_queue-branch`, `_release-owned-files` and `_skills-update`. Every other body first runs in a calling repo.
 
 Rules at the boundary:
 
@@ -88,7 +88,7 @@ The queue bodies derive the integration branch differently: `_queue-branch.yml` 
 ## CI
 
 - CI is **bodies-as-jobs** the caller composes ([ADR-0004](docs/99.adr/0004-compose-ci-from-bodies-that-are-jobs.md)). Inputs state what a body cannot know (which PHP versions, whether a package supports MySQL or MariaDB), never which parts to skip.
-- CI bodies: `_ci-check`, `_ci-node`, `_ci-laravel`, `_ci-go`, `_ci-rust`, `_ci-gradle`, `_ci-tofu`, `_ci-e2e`, `_ci-lighthouse`, `_coverage`, `_release-owned-files` (refuses `dev` edits to what release-please writes; override label `release-please: override`); around them `_verified` / `_record-verified` (tree-hash markers) and `_detect-changes` / `_record-area-fingerprints`.
+- CI bodies: `_ci-check`, `_ci-node`, `_ci-laravel`, `_ci-go`, `_ci-rust`, `_ci-gradle`, `_ci-tofu`, `_ci-e2e`, `_ci-lighthouse`, `_coverage`, `_release-owned-files` (guards files owned by bumpthis or release-please on PRs into `dev`, with override label `release-please: override`); around them `_verified` / `_record-verified` (tree-hash markers) and `_detect-changes` / `_record-area-fingerprints`.
 - `_ci-check.yml` runs one job with one step per task and runs every task before failing ([ADR-0007](docs/99.adr/0007-run-the-gate-as-one-job-with-a-step-per-check.md)). The tasks come from the repo's `check` script: split on `&&`, bare `pnpm <task>` calls expanded recursively. A nested script is split only when every part is such a call, else it runs whole as one task; a gate script with any other part fails with `::error::` naming each one. It hands out **no credential** — a check needing a token stays a job beside the caller.
 - `_detect-changes.yml`'s fingerprint job carries **no `permissions:` block** on purpose: a block is validated at startup for every caller.
 - `_ci-lighthouse.yml` audits one page per runner; that isolation is the method, not an input.
@@ -157,4 +157,3 @@ All 25 repos call the bodies. A migration PR carries each trap's fix in the same
 - `group: fast-forward-queue` is unqualified; if it is not caller-scoped, two repos draining at once serialise.
 - `check:inputs` cannot see callers elsewhere, which pin older SHAs.
 - `ci.yml` triggers on `pull_request` only, so `CI / Gate` never reports on `main` and the ruleset picker cannot offer it — the name has to be typed.
-- release-please `node` vs. `simple`.
