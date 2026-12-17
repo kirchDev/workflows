@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.24.0](https://github.com/kirchDev/workflows/compare/v0.23.0...v0.24.0) (2026-12-17)
+
+
+### Features
+
+* **release-owned-files:** support bumpthis configuration ([#131](https://github.com/kirchDev/workflows/issues/131)) ([a0a2fe7](https://github.com/kirchDev/workflows/commit/a0a2fe7af52daf3994cc6716835c6c00e3410273))
+
 ## [0.23.0](https://github.com/kirchDev/workflows/compare/v0.22.0...v0.23.0) (2026-12-08)
 
 
