@@ -1,0 +1,7 @@
+tag-template = "v{version}"
+major-tag = true
+integration-branches = ["dev"]
+version-files = [{ path = "package.json", updater = "json", key = "$.version" }]
+
+[type-bumps]
+revert = "patch"
