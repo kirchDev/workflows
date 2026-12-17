@@ -1,5 +1,128 @@
 # Changelog
 
+## [0.24.0](https://github.com/kirchDev/workflows/compare/v0.23.0...v0.24.0) (2026-12-17)
+
+
+### Features
+
+* **release-owned-files:** support bumpthis configuration ([#131](https://github.com/kirchDev/workflows/issues/131)) ([a0a2fe7](https://github.com/kirchDev/workflows/commit/a0a2fe7af52daf3994cc6716835c6c00e3410273))
+
+## [0.23.0](https://github.com/kirchDev/workflows/compare/v0.22.0...v0.23.0) (2026-12-08)
+
+
+### Features
+
+* **ci-laravel:** add optional MySQL and MariaDB runs ([#124](https://github.com/kirchDev/workflows/issues/124)) ([ebde421](https://github.com/kirchDev/workflows/commit/ebde42117914992fcf367be179258143042c7280))
+* **release-please:** expose release outputs for a selected package ([#117](https://github.com/kirchDev/workflows/issues/117)) ([4e4eef4](https://github.com/kirchDev/workflows/commit/4e4eef478d169cc2e9ffe05ffb3ef0e90e57b72d))
+
+
+### Reverts
+
+* **release-please:** remove the unreleased package selector ([#121](https://github.com/kirchDev/workflows/issues/121)) ([e9c48c6](https://github.com/kirchDev/workflows/commit/e9c48c63df65d06c8413d3c6cedc4b313a64c4e5))
+
+## [0.22.0](https://github.com/kirchDev/workflows/compare/v0.21.0...v0.22.0) (2026-12-04)
+
+
+### Features
+
+* **publish-rust-binaries:** publish static Linux binaries and SHA-256 checksums on a release ([#112](https://github.com/kirchDev/workflows/issues/112)) ([1689c88](https://github.com/kirchDev/workflows/commit/1689c88271d433414b67d578c3368e3cf4e46520))
+
+## [0.21.0](https://github.com/kirchDev/workflows/compare/v0.20.0...v0.21.0) (2026-12-03)
+
+
+### Features
+
+* **publish-npm:** publish in the caller's npm environment ([#108](https://github.com/kirchDev/workflows/issues/108)) ([c479724](https://github.com/kirchDev/workflows/commit/c479724e200b327fca0d0e356f1a95e7f05a0ed9))
+
+## [0.20.0](https://github.com/kirchDev/workflows/compare/v0.19.4...v0.20.0) (2026-12-02)
+
+
+### Features
+
+* **release-owned-files:** refuse dev edits to what release-please writes on main ([b12a839](https://github.com/kirchDev/workflows/commit/b12a839ed29d16a3c588d10abc43d5dfbb379fb9)), closes [#99](https://github.com/kirchDev/workflows/issues/99)
+
+
+### Bug Fixes
+
+* **ci-check:** keep a multiline gate part in one error annotation ([9998127](https://github.com/kirchDev/workflows/commit/99981276beba53913c2a6b7ceef664d6311bdecd)), closes [#95](https://github.com/kirchDev/workflows/issues/95)
+* **ci-check:** name every unsplit gate part and fall back only without a gate ([44d579e](https://github.com/kirchDev/workflows/commit/44d579edf26f0c24591ab1537928adcd7081736c)), closes [#95](https://github.com/kirchDev/workflows/issues/95)
+* **ci-check:** stop dropping a script part the resolver cannot split ([055fd80](https://github.com/kirchDev/workflows/commit/055fd80663f7aa893dbce12789479adff0c6603f)), closes [#95](https://github.com/kirchDev/workflows/issues/95)
+* **release-owned-files:** cover every strategy, skip a cancelled Gate, name the label command ([9c437f7](https://github.com/kirchDev/workflows/commit/9c437f75f291eab55dfd2bc605c991c08ae7ff7a)), closes [#99](https://github.com/kirchDev/workflows/issues/99)
+* **release-owned-files:** own every version file the strategy writes, compared by value ([099b5b6](https://github.com/kirchDev/workflows/commit/099b5b679689dedbf8c0c17ceccee81d8658e4d4)), closes [#99](https://github.com/kirchDev/workflows/issues/99)
+
+## [0.19.4](https://github.com/kirchDev/workflows/compare/v0.19.3...v0.19.4) (2026-12-02)
+
+
+### Bug Fixes
+
+* **release-please:** delete only the released PR's branch, not every release-please branch ([#102](https://github.com/kirchDev/workflows/issues/102)) ([1bf612c](https://github.com/kirchDev/workflows/commit/1bf612c01a1d902d09825098496aa32e63e61f8c))
+
+## [0.19.3](https://github.com/kirchDev/workflows/compare/v0.19.2...v0.19.3) (2026-11-26)
+
+
+### Bug Fixes
+
+* **fast-forward-queue:** consider exactly one queue PR of this repository, on any page ([72b8fb0](https://github.com/kirchDev/workflows/commit/72b8fb0ea67e0690142a3d85b5fd15902263d390))
+* **fast-forward-queue:** land only once every required check passed in the PR's own run ([#96](https://github.com/kirchDev/workflows/issues/96)) ([72b8fb0](https://github.com/kirchDev/workflows/commit/72b8fb0ea67e0690142a3d85b5fd15902263d390))
+* **queue-branch:** find the open queue branch on every page and only in this repository ([72b8fb0](https://github.com/kirchDev/workflows/commit/72b8fb0ea67e0690142a3d85b5fd15902263d390))
+
+## [0.19.2](https://github.com/kirchDev/workflows/compare/v0.19.1...v0.19.2) (2026-11-25)
+
+
+### Bug Fixes
+
+* **ci-go:** default golangci-lint to v2.15.0 ([b54bf0f](https://github.com/kirchDev/workflows/commit/b54bf0f761097858a63d0f61cd9d00edb79c088c))
+* **ci-rust:** move the rust-toolchain pin to the current stable head ([87271f8](https://github.com/kirchDev/workflows/commit/87271f8fc333316df68f6fc24aafd0da6627fbac))
+
+## [0.19.1](https://github.com/kirchDev/workflows/compare/v0.19.0...v0.19.1) (2026-11-24)
+
+
+### Bug Fixes
+
+* **ci-check:** run the check on push events ([22899b7](https://github.com/kirchDev/workflows/commit/22899b7d133dd99db1c773113fb11d66c7f89c62))
+
+## [0.19.0](https://github.com/kirchDev/workflows/compare/v0.18.0...v0.19.0) (2026-11-24)
+
+
+### Features
+
+* **skills-update:** refresh the project agent skills into the integration branch ([449caad](https://github.com/kirchDev/workflows/commit/449caad62ccc32cfba97a861c39f8b2199ceafdb))
+
+
+### Bug Fixes
+
+* **ci-check:** run every check before failing the gate ([8e44423](https://github.com/kirchDev/workflows/commit/8e44423201e3508ada827f0ca6721aa9b09ef77d))
+* **codeql:** skip the analysis on draft pull requests ([c79655a](https://github.com/kirchDev/workflows/commit/c79655abcb0d6f27b671cee01b4dda3fa68597ca))
+* **deps:** move the bodies' action pins to their current releases ([b42af5c](https://github.com/kirchDev/workflows/commit/b42af5c078ff6800d85f16ada729964dcad0deed))
+
+## [0.18.0](https://github.com/kirchDev/workflows/compare/v0.17.0...v0.18.0) (2026-11-02)
+
+
+### Features
+
+* **detect-changes:** decide areas by content fingerprint ([#82](https://github.com/kirchDev/workflows/issues/82)) ([6be1d10](https://github.com/kirchDev/workflows/commit/6be1d10140a590eb91b15e00e2098357d43be07c))
+
+## [0.17.0](https://github.com/kirchDev/workflows/compare/v0.16.0...v0.17.0) (2026-10-20)
+
+
+### Features
+
+* **ci-rust:** accept an explicit toolchain input ([#75](https://github.com/kirchDev/workflows/issues/75)) ([045efc0](https://github.com/kirchDev/workflows/commit/045efc0ee651fc1a3c0891f42124b3c6777b9280))
+
+## [0.16.0](https://github.com/kirchDev/workflows/compare/v0.15.0...v0.16.0) (2026-10-20)
+
+
+### Features
+
+* pick the queue and regenerated-pr apps by owner ([#72](https://github.com/kirchDev/workflows/issues/72)) ([df09d8d](https://github.com/kirchDev/workflows/commit/df09d8d07139a623e975b734ca859671a296313e))
+
+## [0.15.0](https://github.com/kirchDev/workflows/compare/v0.14.1...v0.15.0) (2026-10-20)
+
+
+### Features
+
+* **release-please:** pick the release app by owner ([#70](https://github.com/kirchDev/workflows/issues/70)) ([2a6d8f4](https://github.com/kirchDev/workflows/commit/2a6d8f44929747651bf551c5cf5249da221a7009))
+
 ## [0.14.1](https://github.com/kirchDev/workflows/compare/v0.14.0...v0.14.1) (2026-10-12)
 
 
