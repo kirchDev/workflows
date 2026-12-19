@@ -335,13 +335,7 @@ test('optional aggregate gates remain on by default and reject failed or cancell
       /      gate:\n[\s\S]*?        type: boolean\n        default: true/u
     );
     const gate = source.split('\n  gate:\n')[1]!;
-    assert.ok(
-      gate.includes(
-        name === 'check'
-          ? "if: ${{ !cancelled() && inputs.gate && needs.check.result != 'skipped' }}"
-          : 'if: ${{ !cancelled() && inputs.gate }}'
-      )
-    );
+    assert.ok(gate.includes('if: ${{ !cancelled() && inputs.gate'));
     const command = gate
       .split('        run: |\n')[1]!
       .split('\n')
@@ -350,7 +344,12 @@ test('optional aggregate gates remain on by default and reject failed or cancell
       .join('\n');
     for (const result of ['success', 'skipped', 'failure', 'cancelled']) {
       const run = spawnSync('bash', ['-c', command], {
-        env: { ...process.env, RESULT: result, RESULTS: `success ${result}` },
+        env: {
+          ...process.env,
+          RESULT: result,
+          RESULTS: `success ${result}`,
+          TEST_SHARDS: ''
+        },
         encoding: 'utf8'
       });
       assert.equal(
@@ -359,6 +358,17 @@ test('optional aggregate gates remain on by default and reject failed or cancell
         run.stderr
       );
     }
+  }
+});
+
+test('the sharded Gate accepts only a successful matrix result', () => {
+  const command = script('Check the result', '_ci-check.yml');
+  for (const result of ['success', 'skipped', 'failure', 'cancelled', '']) {
+    const run = spawnSync('bash', ['-c', command], {
+      env: { ...process.env, RESULTS: result, TEST_SHARDS: '[1,2]' },
+      encoding: 'utf8'
+    });
+    assert.equal(run.status, result === 'success' ? 0 : 1, run.stdout);
   }
 });
 
@@ -397,6 +407,44 @@ test('the gate runs every task and fails once, naming each failure', () => {
       for (const task of fail.split(' ').filter(Boolean))
         assert.ok(run.stdout.includes(`::error::${task} failed.`), run.stdout);
     }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('shards run the resolved test task, and only the first runs the other checks', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-shards-'));
+  try {
+    writeFileSync(
+      join(root, 'pnpm'),
+      '#!/usr/bin/env bash\necho "$1:${CI_TEST_SHARD:-}"\n[[ "$1" != "$FAIL" ]]\n',
+      { mode: 0o755 }
+    );
+    const run = (index: number, tasks: string, fail = '') =>
+      spawnSync('bash', ['-c', script('Run the checks', '_ci-check.yml')], {
+        env: {
+          ...process.env,
+          PATH: `${root}:${process.env.PATH}`,
+          TASKS: tasks,
+          TEST_SHARDS: '[1,2,3]',
+          SHARD_INDEX: String(index),
+          SHARD_TOTAL: '3',
+          FAIL: fail
+        },
+        encoding: 'utf8'
+      });
+    const first = run(0, 'lint format test');
+    assert.equal(first.status, 0, first.stderr);
+    assert.deepEqual(first.stdout.match(/^\w+:.*$/gm), [
+      'lint:',
+      'format:',
+      'test:1/3'
+    ]);
+    const last = run(2, 'lint format test', 'test');
+    assert.equal(last.status, 1, last.stdout);
+    assert.deepEqual(last.stdout.match(/^\w+:.*$/gm), ['test:3/3']);
+    assert.match(last.stdout, /::error::test failed\./);
+    assert.equal(run(1, 'lint format').status, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -659,7 +707,7 @@ test('a push runs the check and its gate; a draft pull request skips both', () =
       assert.equal(
         evaluate(gate, {
           github,
-          inputs: { gate: true },
+          inputs: { gate: true, 'test-shards': '' },
           needs: { check: { result: checkResult } },
           'cancelled()': false
         }),

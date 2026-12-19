@@ -7,21 +7,9 @@ name: CI Check (reusable)
 # an integration branch for a repo that commits there directly. See README → CI
 # for the stub.
 #
-# ONE JOB, ONE STEP PER TASK — not one step running them all, and not one job
-# per task either.
-#
-# Collapsing everything into `pnpm check` would cost the run overview: a red
-# build stops saying WHICH check failed. Each task therefore gets its own
-# `::group::` and its own error line.
-#
-# Fanning the tasks out over a MATRIX was the other candidate, and loses here on
-# arithmetic. Jobs share nothing — separate runner, separate filesystem,
-# separate `node_modules` — so n jobs mean n checkouts and n installs. For these
-# repos a whole run takes one to two minutes and is mostly setup, so starting
-# four runners to parallelise four ten-second tasks makes the run slower and
-# burns four runners instead of one. The matrix earns its overhead where a
-# single task runs for minutes (the Laravel and Go bodies) and where one aspect
-# should be a required check on its own. Not here.
+# One runner is the default: for short tasks a second checkout and install
+# cost more than parallel execution saves. A caller with a long test task
+# can opt into sharding while keeping the same aggregate Gate.
 #
 # THE TASK LIST IS DERIVED FROM THE GATE SCRIPT, not configured. Every repo
 # already declares its checks in `package.json`, in order:
@@ -65,6 +53,13 @@ on:
         required: false
         type: string
         default: check
+      test-shards:
+        description: >-
+          JSON array of shard labels, for example [1,2,3]. Opt in only when
+          the resolved test script partitions its tests by CI_TEST_SHARD
+          (one-based index/total). The first runner also runs the other checks.
+        type: string
+        default: ''
       fallback-tasks:
         description: >-
           JSON array used only when the gate script does not exist — a repo that
@@ -139,7 +134,11 @@ concurrency:
 
 jobs:
   check:
-    name: Lint & Format
+    name: ${{ inputs.test-shards == '' && 'Lint & Format' || format('Checks (shard {0})', matrix.shard) }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(inputs.test-shards || '[1]') }}
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
@@ -339,13 +338,38 @@ jobs:
       - name: Run the checks
         env:
           TASKS: ${{ steps.resolve.outputs.tasks }}
+          TEST_SHARDS: ${{ inputs.test-shards }}
+          SHARD_INDEX: ${{ strategy.job-index }}
+          SHARD_TOTAL: ${{ strategy.job-total }}
+          REMOTE_SOURCE_CACHE_COMMAND: ${{ inputs.remote-source-cache-command }}
         run: |
           set -uo pipefail
 
+          sharded=false
+          if [[ -n "${TEST_SHARDS:-}" ]]; then
+            if [[ "$SHARD_TOTAL" -lt 2 || " $TASKS " != *" test "* ]]; then
+              echo "::error::test-shards needs at least two shards and a resolved test task."
+              exit 1
+            fi
+            if [[ -n "${REMOTE_SOURCE_CACHE_COMMAND:-}" ]]; then
+              echo "::error::test-shards cannot share a remote-source cache: a shard may only populate part of it."
+              exit 1
+            fi
+            sharded=true
+          fi
+
           failed=()
           for task in $TASKS; do
+            command=(pnpm "$task")
+            if "$sharded"; then
+              if [[ "$task" == test ]]; then
+                command=(env "CI_TEST_SHARD=$((SHARD_INDEX + 1))/$SHARD_TOTAL" "${command[@]}")
+              elif [[ "$SHARD_INDEX" != 0 ]]; then
+                continue
+              fi
+            fi
             echo "::group::$task"
-            if pnpm "$task"; then
+            if "${command[@]}"; then
               echo "::endgroup::"
             else
               echo "::endgroup::"
@@ -359,22 +383,8 @@ jobs:
             exit 1
           fi
 
-  # THE ONE CHECK BRANCH PROTECTION NAMES. `Lint & Format` is stable today,
-  # and this body runs exactly one job — but that is a fact about today, not
-  # a contract. The moment a second job appears here, a rule naming the
-  # first silently stops covering the second.
-  #
-  # This job's name never changes, so the required check is `<caller-job> / Gate`
-  # — a name the CALLING repo already owns, since it chose the caller job's name.
-  # Adding, renaming or removing a job in this body therefore never touches a
-  # branch-protection rule again. Same rule as everywhere else here: what a
-  # caller would otherwise have to maintain by hand is a copy, and copies drift.
-  #
-  # `if: always()` is what makes it a check rather than a report. A skipped job
-  # reports nothing at all, and a required check that never reports does not fail
-  # the merge — it blocks it forever. This one always runs and always answers,
-  # which also settles the open question of whether `skipped` satisfies a
-  # required check: nothing here relies on the answer.
+  # Branch protection uses this stable job name. For a matrix, GitHub waits
+  # for its jobs and exposes their aggregate result as needs.check.result.
   gate:
     name: Gate
     needs: [check]
@@ -393,19 +403,20 @@ jobs:
     # required check is satisfied the same way, and undrafting
     # (`ready_for_review`) starts the run that answers for real. On a push the
     # check always runs, so this gate always judges it.
-    if: ${{ !cancelled() && inputs.gate && needs.check.result != 'skipped' }}
+    if: ${{ !cancelled() && inputs.gate && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (inputs.test-shards != '' || needs.check.result != 'skipped') }}
     runs-on: ${{ inputs.runner }}
     permissions: {}
     steps:
-      # `skipped` would pass here, but the job-level condition above already
-      # keeps this step from ever seeing it for `check`. `cancelled` and
-      # `failure` both fail, so a cancelled run cannot be mistaken for a green
-      # one.
-      - name: Every job must have succeeded or been skipped
+      - name: Check the result
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          TEST_SHARDS: ${{ inputs.test-shards }}
         run: |
           set -euo pipefail
+          if [[ -n "${TEST_SHARDS:-}" && "$RESULTS" != success ]]; then
+            echo "::error::Every shard must succeed (matrix result: '$RESULTS')."
+            exit 1
+          fi
           echo "Job results: $RESULTS"
           for result in $RESULTS; do
             case "$result" in
