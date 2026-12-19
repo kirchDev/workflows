@@ -485,6 +485,13 @@ rejects failures and cancellations. The default is `true`, preserving the stable
 `<caller-job> / Gate` check for existing branch protection. Only opt out after
 confirming branch protection requires the caller's aggregate check.
 
+`_ci-check.yml` accepts `test-shards`, a JSON array of labels such as `'[1,2,3]'`.
+Opt in when the resolved `test` task reads `CI_TEST_SHARD` as a one-based
+index and total, for example `2/3`, and runs that partition. The first runner
+also runs the other resolved checks. `Gate` requires every shard to succeed.
+Use this input with independent test data on each runner. The remote-source
+cache requires a single runner so it can save the complete source set.
+
 `_ci-check.yml` accepts `fetch-depth` (default `1`). Set it to `0` when a
 repository check compares migration filenames or other inputs against a base
 commit. Checkout fetches the history before removing its credentials; install
