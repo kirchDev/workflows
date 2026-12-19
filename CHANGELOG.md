@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.25.0 (2026-12-19)
+
+## Features
+
+- **ci-check:** support opt-in test sharding
+
 ## [0.24.0](https://github.com/kirchDev/workflows/compare/v0.23.0...v0.24.0) (2026-12-17)
 
 
