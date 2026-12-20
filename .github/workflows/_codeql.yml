@@ -39,7 +39,7 @@ on:
 # same caller would share one group and cancel each other — the second to start
 # would kill the first, silently, and the run would report a job that never ran.
 concurrency:
-  group: ${{ github.workflow }}-codeql-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-codeql-${{ github.event_name == 'merge_group' && format('merge-group-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -57,7 +57,7 @@ jobs:
     # gives it: analysing one gates nothing, and the caller's
     # `ready_for_review` trigger runs the analysis the moment it is undrafted.
     # Push, schedule and dispatch carry no pull request and always run.
-    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    if: github.event_name != 'merge_group' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
 
     strategy:
       fail-fast: false
@@ -93,6 +93,99 @@ jobs:
         with:
           category: '/language:${{ matrix.language }}'
 
+  analyze-group:
+    name: Analyze merge group (${{ matrix.language }}, ${{ matrix.revision }})
+    if: github.event_name == 'merge_group' && github.event.repository.visibility == 'public'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    strategy:
+      fail-fast: false
+      matrix:
+        language: ${{ fromJSON(inputs.languages) }}
+        revision: [base, head]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select exact revision for merge-group analysis
+        id: revision
+        env:
+          REVISION: ${{ matrix.revision }}
+          LANGUAGE: ${{ matrix.language }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::Cannot verify the merge group revisions for CodeQL. Check the checks_requested payload and the availability of its base and head commits."; exit 1; }
+          base=$(jq -er '.merge_group.base_sha | strings | select(test("^[0-9a-f]{40}$"))' "$GITHUB_EVENT_PATH") || fail
+          ref=$(jq -er '.merge_group.base_ref | strings | select(startswith("refs/heads/"))' "$GITHUB_EVENT_PATH") || fail
+          jq -e --arg head "$GITHUB_SHA" --arg ref "$GITHUB_REF" '
+            .action == "checks_requested" and .merge_group.head_sha == $head and .merge_group.head_ref == $ref
+          ' "$GITHUB_EVENT_PATH" >/dev/null || fail
+          [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_REF" == refs/heads/* && "$GITHUB_REF" != "$ref" && "$base" != "$GITHUB_SHA" ]] || fail
+          git check-ref-format "$ref" || fail
+          git check-ref-format "$GITHUB_REF" || fail
+          git merge-base --is-ancestor "$base" "refs/remotes/origin/${ref#refs/heads/}" || fail
+          git merge-base --is-ancestor "$base" "$GITHUB_SHA" || fail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || fail
+          case "$LANGUAGE" in
+            actions|javascript-typescript) ;;
+            *)
+              echo "::error::Merge-group CodeQL currently supports actions and javascript-typescript with build mode none."
+              exit 1
+              ;;
+          esac
+          if [[ "$REVISION" == base ]]; then
+            git -c advice.detachedHead=false checkout --detach "$base"
+          fi
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Initialize merge-group CodeQL
+        id: init
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ matrix.language }}
+          build-mode: none
+          queries: security-extended,security-and-quality
+
+      - name: Analyze the selected merge-group revision
+        id: sarif
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: '/language:${{ matrix.language }}'
+          upload: never
+
+      - name: Record revision-bound CodeQL evidence
+        env:
+          REVISION_SHA: ${{ steps.revision.outputs.commit }}
+          CODEQL_VERSION: ${{ steps.init.outputs.codeql-version }}
+          LANGUAGE: ${{ matrix.language }}
+          SARIF_DIR: ${{ steps.sarif.outputs.sarif-output }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          results=("${SARIF_DIR:?Missing CodeQL SARIF output}"/*.sarif)
+          if [[ "${#results[@]}" != 1 || "$(git rev-parse HEAD)" != "$REVISION_SHA" || -z "$CODEQL_VERSION" ]]; then
+            echo "::error::CodeQL did not produce one complete analysis at the expected revision."
+            exit 1
+          fi
+          mkdir "$RUNNER_TEMP/codeql-proof"
+          cp "${results[0]}" "$RUNNER_TEMP/codeql-proof/results.sarif"
+          jq -n --arg commit "$REVISION_SHA" --arg version "$CODEQL_VERSION" --arg language "$LANGUAGE" \
+            '{commit: $commit, version: $version, language: $language}' > "$RUNNER_TEMP/codeql-proof/proof.json"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: merge-group-codeql-${{ github.run_attempt }}-${{ matrix.revision }}-${{ matrix.language }}
+          path: ${{ runner.temp }}/codeql-proof/
+          if-no-files-found: error
+          retention-days: 1
+
   # THE ONE CHECK BRANCH PROTECTION NAMES. `Analyze (go)` carries the
   # language in its name, so a rule naming it waits forever the day the
   # `languages` input changes — silently, and on the next pull request
@@ -104,14 +197,11 @@ jobs:
   # branch-protection rule again. Same rule as everywhere else here: what a
   # caller would otherwise have to maintain by hand is a copy, and copies drift.
   #
-  # `if: always()` is what makes it a check rather than a report. A skipped job
-  # reports nothing at all, and a required check that never reports does not fail
-  # the merge — it blocks it forever. This one always runs and always answers,
-  # which also settles the open question of whether `skipped` satisfies a
-  # required check: nothing here relies on the answer.
+  # A merge group needs its Gate even when analysis was skipped. Draft PRs keep
+  # the existing skipped Gate until ready_for_review starts analysis.
   gate:
     name: Gate
-    needs: [analyze]
+    needs: [analyze, analyze-group]
     # `!cancelled()` RATHER THAN `always()`, and the difference is not cosmetic.
     # Under `always()` this job still runs while concurrency is cancelling the run
     # around it, sees `cancelled` in the results and reports a FAILURE — turning a
@@ -123,15 +213,17 @@ jobs:
     # Skipped rather than green when the analysis was skipped on a draft — the
     # same distinction _ci-check.yml's gate draws, so a missing scan never
     # reads as a clean one.
-    if: ${{ !cancelled() && needs.analyze.result != 'skipped' }}
+    if: ${{ !cancelled() && (github.event_name == 'merge_group' || needs.analyze.result != 'skipped') }}
     runs-on: ${{ inputs.runner }}
-    permissions: {}
+    permissions:
+      contents: read
     steps:
       # `cancelled` and `failure` both fail, so a cancelled run cannot be
       # mistaken for a green one.
       - name: Every job must have succeeded or been skipped
+        if: github.event_name != 'merge_group'
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RESULTS: ${{ needs.analyze.result }}
         run: |
           set -euo pipefail
           echo "Job results: $RESULTS"
@@ -144,3 +236,65 @@ jobs:
                 ;;
             esac
           done
+
+      - name: Require successful merge-group analyses
+        if: github.event_name == 'merge_group'
+        env:
+          RESULT: ${{ needs.analyze-group.result }}
+        run: |
+          if [[ "$RESULT" != success ]]; then
+            echo "::error::Every merge group CodeQL scan must succeed (matrix result: '$RESULT')."
+            exit 1
+          fi
+
+      - name: Verify the reusable workflow source
+        if: github.event_name == 'merge_group'
+        env:
+          SOURCE_REPOSITORY: ${{ fromJSON(toJSON(job)).workflow_repository }}
+          SOURCE_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          if [[ ! "$SOURCE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || ! "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]; then
+            echo "::error::Cannot locate the pinned reusable workflow source for CodeQL verification."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'merge_group'
+        with:
+          repository: ${{ fromJSON(toJSON(job)).workflow_repository }}
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: github.event_name == 'merge_group'
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: github.event_name == 'merge_group'
+        with:
+          pattern: merge-group-codeql-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/codeql-proof
+
+      - name: Read effective CodeQL policy for the merge group base
+        if: github.event_name == 'merge_group'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          branch=$(jq -er '.merge_group.base_ref | strings | select(startswith("refs/heads/")) | sub("^refs/heads/"; "") | @uri' "$GITHUB_EVENT_PATH")
+          if ! gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/rules/branches/$branch" | jq -e 'add | arrays' > "$RUNNER_TEMP/codeql-policy.json"; then
+            echo "::error::Cannot read the effective GitHub CodeQL policy for the merge group base branch."
+            exit 1
+          fi
+
+      - name: Enforce CodeQL policy on the exact merge-group comparison
+        if: github.event_name == 'merge_group'
+        env:
+          LANGUAGES: ${{ inputs.languages }}
+        run: |
+          set -euo pipefail
+          base=$(jq -er '.merge_group.base_sha' "$GITHUB_EVENT_PATH")
+          node scripts/merge-group-codeql.mjs "$RUNNER_TEMP/codeql-proof" "$RUNNER_TEMP/codeql-policy.json" \
+            "$LANGUAGES" "$base" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"

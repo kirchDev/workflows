@@ -1,0 +1,25 @@
+name: Duxt merge-group contract
+
+on:
+  pull_request:
+    branches: [main, dev]
+    types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
+    types: [checks_requested]
+
+jobs:
+  ci:
+    name: CI / Gate
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - run: test -n "$GITHUB_SHA"
+
+  codeql:
+    name: CodeQL
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    uses: ./.github/workflows/_codeql.yml
