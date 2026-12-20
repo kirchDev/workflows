@@ -311,6 +311,27 @@ test('merge-group CodeQL requires complete, matching evidence and rejects newly 
   }
 });
 
+test('the merge-group CodeQL gate reads its comparator by pinned SHA without a checkout', () => {
+  const gate = parse(readFileSync('.github/workflows/_codeql.yml', 'utf8')).jobs
+    .gate;
+  const steps = gate.steps as { uses?: string; name?: string; run?: string }[];
+  assert.ok(!steps.some((step) => step.uses?.startsWith('actions/checkout')));
+  const fetch = steps.find((step) =>
+    step.name?.startsWith('Fetch the comparator')
+  );
+  assert.ok(
+    fetch?.run?.includes(
+      'contents/scripts/merge-group-codeql.mjs?ref=$SOURCE_SHA'
+    )
+  );
+  assert.ok(
+    steps.some((step) =>
+      step.run?.includes('node "$RUNNER_TEMP/merge-group-codeql.mjs"')
+    )
+  );
+  assert.deepEqual(gate.permissions, { contents: 'read' });
+});
+
 test('repository toolchain is found in the crate or an ancestor without escaping the checkout', () => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-toolchain-'));
   const repo = join(root, 'repo');
