@@ -1,5 +1,15 @@
 # Changelog
 
+# 0.26.0 (2026-12-20)
+
+## Features
+
+- **ci:** verify native GitHub merge groups
+
+## Bug fixes
+
+- **codeql:** read the merge-group comparator by pinned SHA without a checkout
+
 # 0.25.0 (2026-12-19)
 
 ## Features
