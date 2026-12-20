@@ -1,0 +1,33 @@
+name: Skills merge-group contract
+
+on:
+  pull_request:
+    branches: [main, dev]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: CI
+    uses: ./.github/workflows/_ci-check.yml
+    with:
+      node-version: '26'
+      fetch-depth: 0
+      test-shards: '[1, 2]'
+
+  codeql:
+    name: CodeQL
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+      security-events: write
+    uses: ./.github/workflows/_codeql.yml
+
+  release-owned-files:
+    name: Release-owned files
+    uses: ./.github/workflows/_release-owned-files.yml
