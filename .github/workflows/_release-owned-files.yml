@@ -121,46 +121,91 @@ on:
 # caller invokes. Cancelling in progress is right here — adding the label
 # starts a new run that supersedes the red one.
 concurrency:
-  group: ${{ github.workflow }}-release-owned-files-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-release-owned-files-${{ github.event_name == 'merge_group' && format('merge-group-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 jobs:
   check:
     name: Release-owned files
-    # ONLY PULL REQUESTS INTO THE INTEGRATION BRANCH. Release PRs and the
-    # promotion PR target `main` (or `stage`) and are exactly where these files
-    # are meant to change. The integration branch is `dev` wherever it exists —
-    # the rule `_fast-forward-queue.yml` resolves — and a repo without one has
-    # no branch to guard. A pull request into `dev` proves the branch exists,
-    # so no lookup is needed. Not skipped on drafts: the check is cheap, and an
-    # early red is the point.
-    if: github.event.pull_request.base.ref == 'dev'
+    # Guard dev on ordinary PRs. Groups and native stacks resolve applicability
+    # from their own event metadata so an inner layer can inherit trunk policy.
+    if: github.event_name == 'merge_group' || (github.event_name == 'pull_request' && (github.event.pull_request.stack != null || github.event.pull_request.base.ref == 'dev'))
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
+    outputs:
+      applicable: ${{ steps.revisions.outputs.applicable }}
+      verified: ${{ steps.guard.outputs.verified }}
     steps:
-      # The merge commit, and its first parent — the base branch's tip. Diffing
-      # the two is the change the merge would make, without the history a
-      # merge-base computation needs.
+      # Ordinary PRs need only the merge commit and its first parent. Stack and
+      # group validation also needs the trusted branch history.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          ref: ${{ github.event_name == 'merge_group' && github.sha || '' }}
+          fetch-depth: ${{ (github.event_name == 'merge_group' || github.event.pull_request.stack != null) && '0' || '2' }}
           path: target
+
+      - name: Resolve release ownership revisions
+        id: revisions
+        working-directory: target
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::Cannot verify the release ownership base and tested revision for $GITHUB_EVENT_NAME."; exit 1; }
+          read_sha() { jq -er "$1 | strings | select(test(\"^[0-9a-f]{40}$\"))" "$GITHUB_EVENT_PATH"; }
+          verify_branch() {
+            git check-ref-format "refs/heads/$1" &&
+              git merge-base --is-ancestor "$2" "refs/remotes/origin/$1"
+          }
+          if [[ "$GITHUB_EVENT_NAME" == merge_group ]]; then
+            ref=$(jq -er '.merge_group.base_ref | strings | select(startswith("refs/heads/"))' "$GITHUB_EVENT_PATH") || fail
+            branch=${ref#refs/heads/}
+            base=$(read_sha '.merge_group.base_sha') || fail
+            jq -e --arg head "$GITHUB_SHA" --arg ref "$GITHUB_REF" '
+              .action == "checks_requested" and .merge_group.head_sha == $head and .merge_group.head_ref == $ref
+            ' "$GITHUB_EVENT_PATH" >/dev/null || fail
+            [[ "$GITHUB_SHA" =~ ^[0-9a-f]{40}$ && "$GITHUB_REF" == refs/heads/* && "$GITHUB_REF" != "$ref" && "$base" != "$GITHUB_SHA" ]] || fail
+            git check-ref-format "$GITHUB_REF" || fail
+            verify_branch "$branch" "$base" || fail
+            git merge-base --is-ancestor "$base" "$GITHUB_SHA" || fail
+            policy=$base
+          elif jq -e '.pull_request.stack != null' "$GITHUB_EVENT_PATH" >/dev/null; then
+            branch=$(jq -er '.pull_request.stack.base.ref | strings' "$GITHUB_EVENT_PATH") || fail
+            policy=$(read_sha '.pull_request.stack.base.sha') || fail
+            base=$(read_sha '.pull_request.base.sha') || fail
+            head=$(read_sha '.pull_request.head.sha') || fail
+            verify_branch "$branch" "$policy" || fail
+            [[ "$(git rev-parse HEAD^1)" == "$base" && "$(git rev-parse HEAD^2)" == "$head" ]] || fail
+          else
+            branch=dev
+            base=$(git rev-parse HEAD^1) || fail
+            policy=$base
+          fi
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || fail
+          if [[ "$branch" == dev ]]; then
+            echo 'applicable=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'applicable=false' >> "$GITHUB_OUTPUT"
+          fi
+          printf 'base=%s\npolicy=%s\n' "$base" "$policy" >> "$GITHUB_OUTPUT"
 
       # Node of our own choosing, not whatever the runner image ships: the
       # callers include Rust and Go repos, and Blacksmith's image is not
       # GitHub's.
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.revisions.outputs.applicable == 'true'
         with:
           node-version: '24'
 
       - name: Detect bumpthis on the base branch
         id: bumpthis
+        if: steps.revisions.outputs.applicable == 'true'
         working-directory: target
+        env:
+          POLICY_BASE: ${{ steps.revisions.outputs.policy }}
         run: |
           set -euo pipefail
-          configs=$(git ls-tree --name-only HEAD^1 -- bumpthis.toml bumpthis.yaml bumpthis.json)
+          configs=$(git ls-tree --name-only "$POLICY_BASE" -- bumpthis.toml bumpthis.yaml bumpthis.json)
           if [[ -n "$configs" ]]; then
             echo 'present=true' >> "$GITHUB_OUTPUT"
           fi
@@ -188,23 +233,33 @@ jobs:
       # THE LABEL IS READ OFF THE EVENT, so the caller's trigger must list
       # `labeled` and `unlabeled`: a re-run replays the payload it started with.
       - name: Refuse edits to release-owned files
+        id: guard
+        if: steps.revisions.outputs.applicable == 'true'
         working-directory: target
         env:
           CONFIG_FILE: ${{ inputs.config-file }}
           MANIFEST_FILE: ${{ inputs.manifest-file }}
           LABELS: ${{ toJSON(github.event.pull_request.labels.*.name) }}
           PARSER_ROOT: ${{ github.workspace }}/workflow-source
+          DIFF_BASE: ${{ steps.revisions.outputs.base }}
+          POLICY_BASE: ${{ steps.revisions.outputs.policy }}
         run: |
           set -euo pipefail
           node -e '
             const { execFileSync } = require("node:child_process");
+            const { appendFileSync } = require("node:fs");
             const path = require("node:path").posix;
 
             const OVERRIDE = "release-please: override";
             const Q = String.fromCharCode(39);
-            const BASE = "HEAD^1";
+            const BASE = process.env.DIFF_BASE || "HEAD^1";
+            const POLICY = process.env.POLICY_BASE || BASE;
             const HEAD = "HEAD";
             const { CONFIG_FILE, MANIFEST_FILE } = process.env;
+            const passed = () => {
+              if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, "verified=true\n");
+              process.exit(0);
+            };
 
             const git = (...args) =>
               execFileSync("git", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 28 });
@@ -219,14 +274,14 @@ jobs:
             const data = (text) => String(text).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
             const property = (text) => data(text).replace(/:/g, "%3A").replace(/,/g, "%2C");
 
-            const bumpthisFiles = git("ls-tree", BASE, "--", "bumpthis.toml", "bumpthis.yaml", "bumpthis.json").trimEnd().split("\n").filter(Boolean);
+            const bumpthisFiles = git("ls-tree", POLICY, "--", "bumpthis.toml", "bumpthis.yaml", "bumpthis.json").trimEnd().split("\n").filter(Boolean);
             const [bumpthisMode, , , bumpthisConfig] = bumpthisFiles[0]?.split(/\s+/) ?? [];
             const releaseTool = bumpthisConfig ? "bumpthis" : "release-please";
             const configFile = bumpthisConfig ?? CONFIG_FILE;
-            const configText = show(BASE, configFile);
+            const configText = show(POLICY, configFile);
             if (!bumpthisConfig && configText === null) {
               console.log(`No ${CONFIG_FILE} on the base branch: release-please owns no file here.`);
-              process.exit(0);
+              passed();
             }
             const configError = (reason) => {
               console.log(`::error file=${property(configFile)}::${data(`${configFile} on the base branch: ${reason}`)}`);
@@ -671,7 +726,7 @@ jobs:
               const search = (found, part, what, holds) => {
                 own(directory, part, what, why).test = (file) => {
                   const inside = directory === "." ? file : file.startsWith(`${directory}/`) ? file.slice(directory.length + 1) : null;
-                  return inside !== null && found(inside, path.basename(inside)) && (!holds || holds(show(BASE, file) ?? ""));
+                  return inside !== null && found(inside, path.basename(inside)) && (!holds || holds(show(POLICY, file) ?? ""));
                 };
               };
               const goVersion = firstMatch(new RegExp(`const Version = "${SEMVER}"`));
@@ -683,13 +738,13 @@ jobs:
                 for (const lock of ["package-lock.json", "npm-shrinkwrap.json"]) version(lock, json(["version"], ["packages", "", "version"]), "the \"version\" field");
                 let name = options["package-name"];
                 try {
-                  name ??= JSON.parse(show(BASE, resolve(pkg, "package.json")) ?? "{}").name;
+                  name ??= JSON.parse(show(POLICY, resolve(pkg, "package.json")) ?? "{}").name;
                 } catch {}
                 if (typeof name === "string" && name) version("samples/package.json", json(["dependencies", name]), `the "${name}" dependency`);
                 changelogJson();
                 if (type === "expo") version("app.json", json(["expo", "version"], ["expo", "ios", "buildNumber"], ["expo", "android", "versionCode"]), "the Expo version");
               } else if (type === "rust") {
-                const manifest = parse(show(BASE, resolve(pkg, "Cargo.toml")));
+                const manifest = parse(show(POLICY, resolve(pkg, "Cargo.toml")));
                 if (manifest === undefined) {
                   version("Cargo.toml", whole, "the manifest, which this check cannot parse");
                   version("Cargo.lock", whole, "the lockfile, whose crates this check cannot name");
@@ -701,7 +756,7 @@ jobs:
                     for (const member of members) {
                       if (typeof member !== "string") continue;
                       const file = `${member}/Cargo.toml`;
-                      const parsed = parse(show(BASE, resolve(pkg, file)));
+                      const parsed = parse(show(POLICY, resolve(pkg, file)));
                       if (parsed === null) continue;
                       if (parsed === undefined) version(file, whole, "the manifest, which this check cannot parse");
                       else manifests.push(file);
@@ -719,7 +774,7 @@ jobs:
                 version("setup.cfg", firstMatch(new RegExp(`version ?= ?${SEMVER}`)), "the version");
                 version("setup.py", firstMatch(new RegExp(`version ?= ?${QUOTE}${SEMVER}${QUOTE}`)), "the version");
                 const python = firstMatch(new RegExp(`__version__ ?= ?${QUOTE}${SEMVER}${QUOTE}`));
-                const pyproject = parse(show(BASE, resolve(pkg, "pyproject.toml")));
+                const pyproject = parse(show(POLICY, resolve(pkg, "pyproject.toml")));
                 const project = valueAt(pyproject, ["project"]) ?? valueAt(pyproject, ["tool", "poetry"]);
                 const name = project ? valueAt(project, ["name"]) : options.component || options["package-name"];
                 if (typeof name === "string" && name)
@@ -840,7 +895,14 @@ jobs:
 
             if (findings.size === 0) {
               console.log(`No ${releaseTool}-owned file changed (${owned.length} owned).`);
-              process.exit(0);
+              passed();
+            }
+
+            if (process.env.GITHUB_EVENT_NAME === "merge_group") {
+              for (const [file, finding] of findings)
+                console.log(`::error file=${property(file)}::${data(finding)}`);
+              console.log("::error::Protected changes in this merge group have no revision-bound override evidence. Use protected serial landing for the responsible member.");
+              process.exit(1);
             }
 
             let labels = [];
@@ -854,7 +916,8 @@ jobs:
                 : `${finding} Edited here it conflicts with the next promotion into main, where ${releaseTool} writes it. Revert the edit, or add the "${OVERRIDE}" label if it is deliberate — this check only reads labels, so create it in this repository first if it is missing: gh label create ${Q}${OVERRIDE}${Q}`;
               console.log(`::${overridden ? "warning" : "error"} file=${property(file)}::${data(message)}`);
             }
-            process.exit(overridden ? 0 : 1);
+            if (overridden) passed();
+            process.exit(1);
           '
 
   # THE ONE CHECK BRANCH PROTECTION NAMES, as in every CI body: the required
@@ -879,8 +942,17 @@ jobs:
       - name: Every job must have succeeded or been skipped
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
+          REQUIRED: ${{ github.event_name == 'merge_group' || (github.event_name == 'pull_request' && (github.event.pull_request.stack != null || github.event.pull_request.base.ref == 'dev')) }}
+          APPLICABLE: ${{ needs.check.outputs.applicable }}
+          VERIFIED: ${{ needs.check.outputs.verified }}
         run: |
           set -euo pipefail
+          if [[ "${REQUIRED:-}" == true ]]; then
+            if [[ "$RESULTS" != success || ( "$APPLICABLE" != false && ( "$APPLICABLE" != true || "$VERIFIED" != true ) ) ]]; then
+              echo "::error::Release ownership verification was missing or unsuccessful."
+              exit 1
+            fi
+          fi
           echo "Job results: $RESULTS"
           for result in $RESULTS; do
             case "$result" in

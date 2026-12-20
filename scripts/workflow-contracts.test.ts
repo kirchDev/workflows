@@ -10,6 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 
 function script(name: string, file = '_ci-rust.yml'): string {
   const step = readFileSync(`.github/workflows/${file}`, 'utf8')
@@ -23,6 +24,292 @@ function script(name: string, file = '_ci-rust.yml'): string {
     .map((line) => line.slice(10))
     .join('\n');
 }
+
+test('merge-group CI checks only the exact candidate and its declared base', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-merge-group-'));
+  try {
+    git(root, 'init', '-q');
+    git(root, 'commit', '--allow-empty', '-qm', 'base');
+    const base = git(root, 'rev-parse', 'HEAD');
+    git(root, 'commit', '--allow-empty', '-qm', 'group');
+    const head = git(root, 'rev-parse', 'HEAD');
+    git(root, 'update-ref', 'refs/remotes/origin/dev', base);
+    git(root, 'checkout', '-q', '--orphan', 'unrelated');
+    git(root, 'commit', '--allow-empty', '-qm', 'unrelated');
+    git(
+      root,
+      'update-ref',
+      'refs/remotes/origin/unrelated',
+      git(root, 'rev-parse', 'HEAD')
+    );
+    git(root, 'checkout', '-q', head);
+    const eventPath = join(root, 'event.json');
+    const ref = 'refs/heads/gh-readonly-queue/dev/pr-42';
+    const group = {
+      base_ref: 'refs/heads/dev',
+      base_sha: base,
+      head_ref: ref,
+      head_sha: head
+    };
+    const verify = (payload: object, sha = head) => {
+      writeFileSync(eventPath, JSON.stringify(payload));
+      return spawnSync(
+        'bash',
+        ['-c', script('Verify merge-group checkout', '_ci-check.yml')],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GITHUB_EVENT_PATH: eventPath,
+            GITHUB_REF: ref,
+            GITHUB_SHA: sha
+          }
+        }
+      );
+    };
+    assert.equal(
+      verify({ action: 'checks_requested', merge_group: group }).status,
+      0
+    );
+    for (const payload of [
+      { action: 'checks_requested' },
+      {
+        action: 'checks_requested',
+        merge_group: { ...group, base_sha: 'a'.repeat(40) }
+      },
+      {
+        action: 'checks_requested',
+        merge_group: { ...group, head_ref: ref + '-other' }
+      },
+      {
+        action: 'checks_requested',
+        merge_group: { ...group, base_ref: 'refs/heads/missing' }
+      },
+      {
+        action: 'checks_requested',
+        merge_group: { ...group, base_ref: 'refs/heads/unrelated' }
+      },
+      { action: 'destroyed', merge_group: group }
+    ]) {
+      const result = verify(payload);
+      assert.equal(result.status, 1, result.stdout + result.stderr);
+      assert.match(result.stdout, /::error::.*merge group/i);
+    }
+    const stale = verify(
+      { action: 'checks_requested', merge_group: { ...group, head_sha: base } },
+      base
+    );
+    assert.equal(stale.status, 1, stale.stdout + stale.stderr);
+    assert.match(stale.stdout, /::error::.*merge group/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('merge-group diagnostics and checks use workflow-local run identities for concurrency', () => {
+  for (const body of ['ci-check', 'codeql', 'release-owned-files']) {
+    const yaml = readFileSync(`.github/workflows/_${body}.yml`, 'utf8');
+    assert.ok(yaml.includes(`github.workflow }}-${body}-`));
+    assert.match(
+      yaml,
+      /github\.event_name == 'merge_group' && format\('merge-group-\{0\}', github\.run_id\) \|\| github\.event\.pull_request\.number \|\| github\.ref/
+    );
+    assert.match(yaml, /cancel-in-progress: true/);
+  }
+});
+
+test('fixture callers subscribe to merge-group checks with their stable gate names', () => {
+  const skills = parse(
+    readFileSync('fixtures/merge-groups/skills.yml', 'utf8')
+  );
+  const duxt = parse(readFileSync('fixtures/merge-groups/duxt.yml', 'utf8'));
+  for (const caller of [skills, duxt]) {
+    assert.deepEqual(caller.on.merge_group.types, ['checks_requested']);
+    assert.ok(caller.on.pull_request.types.includes('ready_for_review'));
+    assert.equal(caller.jobs.codeql.name, 'CodeQL');
+    assert.equal(caller.jobs.codeql.uses, './.github/workflows/_codeql.yml');
+    assert.equal(caller.jobs.codeql.permissions['security-events'], 'write');
+  }
+  assert.equal(duxt.jobs.ci.name, 'CI / Gate');
+  assert.equal(duxt.jobs.ci.uses, undefined);
+  assert.equal(skills.jobs.ci.name, 'CI');
+  assert.equal(skills.jobs.ci.uses, './.github/workflows/_ci-check.yml');
+  assert.deepEqual(JSON.parse(skills.jobs.ci.with['test-shards']), [1, 2]);
+  assert.equal(skills.jobs.ci.with['gate-script'], 'verify');
+  const skillsScripts = {
+    check: 'pnpm lint && pnpm format',
+    verify: 'pnpm check && pnpm skills:check && pnpm typecheck && pnpm test'
+  };
+  const resolved = resolveChecks(
+    skillsScripts,
+    skills.jobs.ci.with['gate-script']
+  );
+  assert.equal(resolved.status, 0, resolved.stdout + resolved.stderr);
+  assert.match(resolved.output, /lint format skills:check typecheck test/);
+  assert.doesNotMatch(
+    resolveChecks(skillsScripts).output,
+    /\btest\b/,
+    'the default check script resolves no test task for Skills'
+  );
+  assert.equal(skills.jobs['release-owned-files'].name, 'Release-owned files');
+  assert.equal(
+    skills.jobs['release-owned-files'].uses,
+    './.github/workflows/_release-owned-files.yml'
+  );
+});
+
+test('merge-group CI requires evidence of every configured shard at the candidate SHA', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-merge-group-gate-'));
+  const sha = 'a'.repeat(40);
+  const run = (result = 'success') =>
+    spawnSync('bash', ['-c', script('Check the result', '_ci-check.yml')], {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        GITHUB_EVENT_NAME: 'merge_group',
+        GITHUB_SHA: sha,
+        PROOF_DIR: root,
+        RESULTS: result,
+        TEST_SHARDS: '[1,2]'
+      }
+    });
+  try {
+    assert.equal(run().status, 1, 'no successful shard evidence');
+    writeFileSync(join(root, 'shard-0.sha'), sha + '\n');
+    writeFileSync(join(root, 'shard-1.sha'), 'b'.repeat(40) + '\n');
+    assert.equal(run().status, 1, 'a successful shard from another revision');
+    writeFileSync(join(root, 'shard-1.sha'), sha + '\n');
+    assert.equal(run().status, 0, 'every shard at this revision');
+    for (const result of ['failure', 'cancelled', 'skipped', ''])
+      assert.equal(run(result).status, 1, result);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('merge-group CodeQL requires complete, matching evidence and rejects newly blocking findings', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-codeql-group-'));
+  const base = 'a'.repeat(40);
+  const head = 'b'.repeat(40);
+  const policy = join(root, 'policy.json');
+  const rule = {
+    id: 'fixture/check',
+    defaultConfiguration: { level: 'warning' },
+    properties: { 'security-severity': '7.0' }
+  };
+  const finding = {
+    ruleId: rule.id,
+    ruleIndex: 0,
+    message: { text: 'Fixture result' },
+    locations: [
+      { physicalLocation: { artifactLocation: { uri: 'index.js' } } }
+    ],
+    partialFingerprints: { primaryLocationLineHash: 'fixture:1' }
+  };
+  const writeScan = (
+    revision: string,
+    commit: string,
+    results: object[],
+    language = 'actions',
+    run: object = {}
+  ) => {
+    const path = join(root, `merge-group-codeql-1-${revision}-${language}`);
+    mkdirSync(path, { recursive: true });
+    writeFileSync(
+      join(path, 'proof.json'),
+      JSON.stringify({ commit, language, version: '2.30.0' })
+    );
+    writeFileSync(
+      join(path, 'results.sarif'),
+      JSON.stringify({
+        version: '2.1.0',
+        runs: [
+          {
+            tool: {
+              driver: {
+                name: 'CodeQL',
+                semanticVersion: '2.30.0'
+              },
+              extensions: [{ name: 'fixture-queries', rules: [rule] }]
+            },
+            automationDetails: { id: `/language:${language}/` },
+            invocations: [{ executionSuccessful: true }],
+            versionControlProvenance: [{ revisionId: commit }],
+            results,
+            ...run
+          }
+        ]
+      })
+    );
+  };
+  const verify = (languages = '["actions"]') => {
+    const result = spawnSync(
+      process.execPath,
+      [
+        'scripts/merge-group-codeql.mjs',
+        root,
+        policy,
+        languages,
+        base,
+        head,
+        '1'
+      ],
+      { encoding: 'utf8' }
+    );
+    assert.doesNotMatch(result.stderr, /ERR_MODULE_NOT_FOUND/);
+    return result;
+  };
+  try {
+    const rules = [
+      {
+        type: 'code_scanning',
+        parameters: {
+          code_scanning_tools: [
+            {
+              tool: 'CodeQL',
+              alerts_threshold: 'errors',
+              security_alerts_threshold: 'high_or_higher'
+            }
+          ]
+        }
+      }
+    ];
+    writeFileSync(policy, JSON.stringify(rules));
+    writeScan('base', base, [finding]);
+    writeScan('head', head, [finding]);
+    assert.equal(verify().status, 0, verify().stderr);
+    assert.equal(
+      verify('["actions","javascript-typescript"]').status,
+      1,
+      'a scan is missing'
+    );
+    writeScan('head', base, [finding]);
+    assert.match(verify().stderr, /revision/i);
+    writeScan('head', head, [finding], 'actions', {
+      versionControlProvenance: [{ revisionId: base }]
+    });
+    assert.equal(verify().status, 1, 'SARIF names another revision');
+    assert.match(verify().stderr, /another revision/i);
+    for (const invocations of [
+      [],
+      undefined,
+      [{ executionSuccessful: false }]
+    ]) {
+      writeScan('head', head, [finding], 'actions', { invocations });
+      assert.equal(verify().status, 1, JSON.stringify(invocations));
+      assert.match(verify().stderr, /incomplete/i);
+    }
+    writeScan('head', head, [finding, finding]);
+    assert.match(verify().stderr, /new CodeQL finding/i);
+    writeScan('head', head, [finding]);
+    writeFileSync(policy, '[]');
+    assert.match(verify().stderr, /policy/i);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
 
 test('repository toolchain is found in the crate or an ancestor without escaping the checkout', () => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-toolchain-'));
@@ -450,7 +737,7 @@ test('shards run the resolved test task, and only the first runs the other check
   }
 });
 
-function resolveChecks(scripts: Record<string, string>) {
+function resolveChecks(scripts: Record<string, string>, gate = 'check') {
   const root = mkdtempSync(join(tmpdir(), 'workflow-resolve-'));
   try {
     writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts }));
@@ -463,7 +750,7 @@ function resolveChecks(scripts: Record<string, string>) {
         cwd: root,
         env: {
           ...process.env,
-          GATE_SCRIPT: 'check',
+          GATE_SCRIPT: gate,
           FALLBACK: '["lint","test"]',
           GITHUB_OUTPUT: output
         },
@@ -578,16 +865,41 @@ test('only an absent gate script falls back; an empty one fails', () => {
 
 test('draft pull requests skip CodeQL and leave both gates skipped, not green', () => {
   const codeql = readFileSync('.github/workflows/_codeql.yml', 'utf8');
-  const analyze = codeql.split('\n  analyze:\n')[1]!.split('\n  gate:\n')[0]!;
-  assert.ok(
-    analyze.includes(
-      "if: github.event_name != 'pull_request' || github.event.pull_request.draft == false"
-    )
-  );
-  assert.ok(
-    codeql
-      .split('\n  gate:\n')[1]!
-      .includes("if: ${{ !cancelled() && needs.analyze.result != 'skipped' }}")
+  const condition = (job: string) => {
+    const expression = codeql
+      .split(`\n  ${job}:\n`)[1]
+      ?.match(/^    if: (.+)$/mu)?.[1];
+    assert.ok(expression, job);
+    return expression;
+  };
+  for (const [event, draft, analysis, group, gate] of [
+    ['pull_request', true, false, false, false],
+    ['pull_request', false, true, false, true],
+    ['push', undefined, true, false, true],
+    ['merge_group', undefined, false, true, true]
+  ] as const) {
+    const context = {
+      github: {
+        event_name: event,
+        event: { pull_request: { draft }, repository: { visibility: 'public' } }
+      },
+      needs: { analyze: { result: analysis ? 'success' : 'skipped' } },
+      'cancelled()': false
+    };
+    assert.equal(evaluate(condition('analyze'), context), analysis, event);
+    assert.equal(evaluate(condition('analyze-group'), context), group, event);
+    assert.equal(evaluate(condition('gate'), context), gate, event);
+    assert.equal(
+      evaluate(condition('gate'), { ...context, 'cancelled()': true }),
+      false,
+      event
+    );
+  }
+  assert.equal(
+    evaluate(condition('analyze-group'), {
+      github: { event_name: 'merge_group', event: { repository: {} } }
+    }),
+    false
   );
   const stub = readFileSync('.github/workflows/codeql.yml', 'utf8');
   assert.match(stub, /types: \[[^\]]*ready_for_review[^\]]*\]/u);
@@ -667,7 +979,7 @@ function evaluate(
   return truthy(result);
 }
 
-test('a push runs the check and its gate; a draft pull request skips both', () => {
+test('push, ready pull requests and merge groups run CI while draft pull requests skip both jobs', () => {
   const body = readFileSync('.github/workflows/_ci-check.yml', 'utf8');
   const condition = (job: string) => {
     const match = body
@@ -689,6 +1001,7 @@ test('a push runs the check and its gate; a draft pull request skips both', () =
   for (const [event, pullRequest, runs] of [
     ['push', undefined, true],
     ['workflow_dispatch', undefined, true],
+    ['merge_group', undefined, true],
     ['pull_request', { draft: false }, true],
     ['pull_request', { draft: true }, false]
   ] as const) {
@@ -703,7 +1016,9 @@ test('a push runs the check and its gate; a draft pull request skips both', () =
     );
     // The gate judges whatever the check did: a failing check still reaches
     // it — and its script fails on `failure` — while a skipped one skips it.
-    for (const checkResult of runs ? ['success', 'failure'] : ['skipped']) {
+    const checkResults = runs ? ['success', 'failure'] : ['skipped'];
+    if (event === 'merge_group') checkResults.push('skipped');
+    for (const checkResult of checkResults) {
       assert.equal(
         evaluate(gate, {
           github,
@@ -1477,7 +1792,12 @@ test("a release deletes only the released PR's own branch, never by prefix", () 
 // sees once the pull request's merge commit is checked out: HEAD^1 is the base
 // branch, HEAD the change. `null` in `head` deletes the file.
 type Tree = Record<string, string | null>;
-function ownedFiles(base: Tree, head: Tree, labels: string[] = []) {
+function ownedFiles(
+  base: Tree,
+  head: Tree,
+  labels: string[] = [],
+  options: { middle?: Tree; event?: string } = {}
+) {
   const root = mkdtempSync(join(tmpdir(), 'workflow-owned-'));
   const write = (files: Tree) => {
     for (const [path, content] of Object.entries(files)) {
@@ -1504,7 +1824,12 @@ function ownedFiles(base: Tree, head: Tree, labels: string[] = []) {
   try {
     git(root, 'init', '-q');
     write(base);
+    const policy = git(root, 'rev-parse', 'HEAD').trim();
+    if (options.middle) write(options.middle);
+    const immediate = git(root, 'rev-parse', 'HEAD').trim();
     write(head);
+    const group = options.event === 'merge_group';
+    const output = join(root, 'output');
     const run = spawnSync(
       'bash',
       [
@@ -1522,7 +1847,11 @@ function ownedFiles(base: Tree, head: Tree, labels: string[] = []) {
           CONFIG_FILE: 'release-please-config.json',
           MANIFEST_FILE: '.release-please-manifest.json',
           PARSER_ROOT: process.cwd(),
-          LABELS: JSON.stringify(labels)
+          LABELS: JSON.stringify(labels),
+          GITHUB_EVENT_NAME: options.event ?? '',
+          GITHUB_OUTPUT: output,
+          DIFF_BASE: options.event ? (group ? policy : immediate) : '',
+          POLICY_BASE: options.event ? policy : ''
         },
         encoding: 'utf8'
       }
@@ -1550,6 +1879,114 @@ const RELEASE_CONFIG = JSON.stringify({
         { type: 'toml', path: 'x.toml', jsonpath: '$.version' }
       ]
     }
+  }
+});
+
+test('release ownership holds over the full merge group while a stack layer uses its immediate base', () => {
+  const base = {
+    'release-please-config.json': RELEASE_CONFIG,
+    'CHANGELOG.md': 'Released\n',
+    'package.json': '{"version":"1.0.0"}'
+  };
+  const middle = { 'CHANGELOG.md': 'Earlier member changed this\n' };
+  const middleWithoutPolicy = { ...middle, 'release-please-config.json': null };
+  const layer = { 'package.json': '{"version":"2.0.0"}' };
+  assert.equal(
+    ownedFiles(base, { 'index.js': '' }, [], { middle, event: 'pull_request' })
+      .status,
+    0
+  );
+  const stack = ownedFiles(base, layer, [], {
+    middle: middleWithoutPolicy,
+    event: 'pull_request'
+  });
+  assert.equal(stack.status, 1, stack.log);
+  assert.match(stack.log, /package\.json/);
+  assert.doesNotMatch(stack.log, /CHANGELOG\.md/);
+  const group = ownedFiles(base, layer, ['release-please: override'], {
+    middle,
+    event: 'merge_group'
+  });
+  assert.equal(group.status, 1, group.log);
+  assert.match(group.log, /CHANGELOG\.md/);
+  assert.match(group.log, /package\.json/);
+  assert.match(group.log, /serial/i);
+});
+
+test('the release ownership workflow verifies the stack trunk and its immediate PR base independently', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-native-stack-'));
+  const commit = () => git(root, 'commit', '--allow-empty', '-qm', 'fixture');
+  try {
+    git(root, 'init', '-qb', 'trunk');
+    commit();
+    const trunk = git(root, 'rev-parse', 'HEAD');
+    git(root, 'update-ref', 'refs/remotes/origin/dev', trunk);
+    commit();
+    const immediate = git(root, 'rev-parse', 'HEAD');
+    git(root, 'checkout', '-qb', 'member');
+    commit();
+    const member = git(root, 'rev-parse', 'HEAD');
+    const tree = git(root, 'rev-parse', 'HEAD^{tree}');
+    const candidate = git(
+      root,
+      'commit-tree',
+      tree,
+      '-p',
+      immediate,
+      '-p',
+      member,
+      '-m',
+      'candidate'
+    );
+    git(root, 'checkout', '--detach', '-q', candidate);
+    const eventPath = join(root, 'event.json');
+    const output = join(root, 'output');
+    const event = {
+      pull_request: {
+        base: { ref: 'lower-layer', sha: immediate },
+        head: { sha: member },
+        stack: { base: { ref: 'dev', sha: trunk }, position: 2, size: 2 }
+      }
+    };
+    const resolve = () => {
+      writeFileSync(eventPath, JSON.stringify(event));
+      writeFileSync(output, '');
+      return spawnSync(
+        'bash',
+        [
+          '-c',
+          script(
+            'Resolve release ownership revisions',
+            '_release-owned-files.yml'
+          )
+        ],
+        {
+          cwd: root,
+          encoding: 'utf8',
+          env: {
+            ...process.env,
+            GITHUB_EVENT_NAME: 'pull_request',
+            GITHUB_EVENT_PATH: eventPath,
+            GITHUB_OUTPUT: output,
+            GITHUB_SHA: candidate
+          }
+        }
+      );
+    };
+    const run = resolve();
+    assert.equal(run.status, 0, run.stdout + run.stderr);
+    assert.equal(
+      readFileSync(output, 'utf8'),
+      `applicable=true\nbase=${immediate}\npolicy=${trunk}\n`
+    );
+    event.pull_request.base.sha = trunk;
+    assert.equal(
+      resolve().status,
+      1,
+      'a stale immediate base cannot satisfy the guard'
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 
@@ -2585,15 +3022,24 @@ test('owned files are checked only on pull requests into the integration branch,
     return match;
   };
   const check = condition('check');
-  for (const [event, base, runs] of [
-    ['pull_request', 'dev', true],
-    ['pull_request', 'main', false],
-    ['pull_request', 'stage', false],
-    ['push', undefined, false]
+  for (const [event, base, trunk, runs] of [
+    ['pull_request', 'dev', undefined, true],
+    ['pull_request', 'main', undefined, false],
+    ['pull_request', 'stage', undefined, false],
+    ['pull_request', 'inner', 'dev', true],
+    ['merge_group', undefined, undefined, true],
+    ['push', undefined, undefined, false]
   ] as const) {
     const github = {
       event_name: event,
-      event: base ? { pull_request: { base: { ref: base } } } : {}
+      event: base
+        ? {
+            pull_request: {
+              base: { ref: base },
+              stack: trunk ? { base: { ref: trunk } } : null
+            }
+          }
+        : {}
     };
     assert.equal(evaluate(check, { github }), runs, `${event} into ${base}`);
   }
