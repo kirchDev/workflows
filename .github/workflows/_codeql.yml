@@ -247,23 +247,27 @@ jobs:
             exit 1
           fi
 
-      - name: Verify the reusable workflow source
+      # FETCH ONE FILE, NOT A CHECKOUT. The comparator is read from the pinned
+      # reusable workflow source by its exact SHA; nothing from the merge group
+      # or a pull request reaches the runner here, and no credentials persist.
+      - name: Fetch the comparator from the pinned reusable workflow source
         if: github.event_name == 'merge_group'
         env:
+          GH_TOKEN: ${{ github.token }}
           SOURCE_REPOSITORY: ${{ fromJSON(toJSON(job)).workflow_repository }}
           SOURCE_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
+          set -euo pipefail
           if [[ ! "$SOURCE_REPOSITORY" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ || ! "$SOURCE_SHA" =~ ^[a-f0-9]{40}$ ]]; then
             echo "::error::Cannot locate the pinned reusable workflow source for CodeQL verification."
             exit 1
           fi
-
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: github.event_name == 'merge_group'
-        with:
-          repository: ${{ fromJSON(toJSON(job)).workflow_repository }}
-          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
-          persist-credentials: false
+          if ! gh api -H 'Accept: application/vnd.github.raw' \
+            "repos/$SOURCE_REPOSITORY/contents/scripts/merge-group-codeql.mjs?ref=$SOURCE_SHA" \
+            > "$RUNNER_TEMP/merge-group-codeql.mjs" || [[ ! -s "$RUNNER_TEMP/merge-group-codeql.mjs" ]]; then
+            echo "::error::Cannot read the CodeQL comparator from the pinned reusable workflow source."
+            exit 1
+          fi
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: github.event_name == 'merge_group'
@@ -296,5 +300,5 @@ jobs:
         run: |
           set -euo pipefail
           base=$(jq -er '.merge_group.base_sha' "$GITHUB_EVENT_PATH")
-          node scripts/merge-group-codeql.mjs "$RUNNER_TEMP/codeql-proof" "$RUNNER_TEMP/codeql-policy.json" \
+          node "$RUNNER_TEMP/merge-group-codeql.mjs" "$RUNNER_TEMP/codeql-proof" "$RUNNER_TEMP/codeql-policy.json" \
             "$LANGUAGES" "$base" "$GITHUB_SHA" "$GITHUB_RUN_ATTEMPT"
