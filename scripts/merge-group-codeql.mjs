@@ -81,12 +81,23 @@ function scan(language, side, commit, threshold) {
     category !== `/language:${language}` ||
     descriptors.length === 0 ||
     !Array.isArray(run.results) ||
-    run.invocations?.some(
-      (invocation) => invocation.executionSuccessful !== true
+    !Array.isArray(run.invocations) ||
+    run.invocations.length === 0 ||
+    run.invocations.some(
+      (invocation) => invocation?.executionSuccessful !== true
     )
   ) {
     throw new Error(
       `Incomplete CodeQL analysis for ${side} ${language} at ${commit}.`
+    );
+  }
+  const provenance = run.versionControlProvenance ?? [];
+  if (
+    !Array.isArray(provenance) ||
+    provenance.some((entry) => entry?.revisionId !== commit)
+  ) {
+    throw new Error(
+      `The ${side} ${language} analysis names another revision than ${commit}.`
     );
   }
   const rules = new Map(descriptors.map((rule) => [rule.id, rule]));

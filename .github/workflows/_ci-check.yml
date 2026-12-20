@@ -174,6 +174,7 @@ jobs:
           git check-ref-format "$base_ref" || fail
           git check-ref-format "$GITHUB_REF" || fail
           [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]] || fail
+          git merge-base --is-ancestor "$base" "refs/remotes/origin/${base_ref#refs/heads/}" || fail
           git merge-base --is-ancestor "$base" "$GITHUB_SHA" || fail
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1

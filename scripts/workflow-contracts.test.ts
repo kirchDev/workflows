@@ -33,6 +33,16 @@ test('merge-group CI checks only the exact candidate and its declared base', () 
     const base = git(root, 'rev-parse', 'HEAD');
     git(root, 'commit', '--allow-empty', '-qm', 'group');
     const head = git(root, 'rev-parse', 'HEAD');
+    git(root, 'update-ref', 'refs/remotes/origin/dev', base);
+    git(root, 'checkout', '-q', '--orphan', 'unrelated');
+    git(root, 'commit', '--allow-empty', '-qm', 'unrelated');
+    git(
+      root,
+      'update-ref',
+      'refs/remotes/origin/unrelated',
+      git(root, 'rev-parse', 'HEAD')
+    );
+    git(root, 'checkout', '-q', head);
     const eventPath = join(root, 'event.json');
     const ref = 'refs/heads/gh-readonly-queue/dev/pr-42';
     const group = {
@@ -71,6 +81,14 @@ test('merge-group CI checks only the exact candidate and its declared base', () 
       {
         action: 'checks_requested',
         merge_group: { ...group, head_ref: ref + '-other' }
+      },
+      {
+        action: 'checks_requested',
+        merge_group: { ...group, base_ref: 'refs/heads/missing' }
+      },
+      {
+        action: 'checks_requested',
+        merge_group: { ...group, base_ref: 'refs/heads/unrelated' }
       },
       { action: 'destroyed', merge_group: group }
     ]) {
@@ -118,6 +136,22 @@ test('fixture callers subscribe to merge-group checks with their stable gate nam
   assert.equal(skills.jobs.ci.name, 'CI');
   assert.equal(skills.jobs.ci.uses, './.github/workflows/_ci-check.yml');
   assert.deepEqual(JSON.parse(skills.jobs.ci.with['test-shards']), [1, 2]);
+  assert.equal(skills.jobs.ci.with['gate-script'], 'verify');
+  const skillsScripts = {
+    check: 'pnpm lint && pnpm format',
+    verify: 'pnpm check && pnpm skills:check && pnpm typecheck && pnpm test'
+  };
+  const resolved = resolveChecks(
+    skillsScripts,
+    skills.jobs.ci.with['gate-script']
+  );
+  assert.equal(resolved.status, 0, resolved.stdout + resolved.stderr);
+  assert.match(resolved.output, /lint format skills:check typecheck test/);
+  assert.doesNotMatch(
+    resolveChecks(skillsScripts).output,
+    /\btest\b/,
+    'the default check script resolves no test task for Skills'
+  );
   assert.equal(skills.jobs['release-owned-files'].name, 'Release-owned files');
   assert.equal(
     skills.jobs['release-owned-files'].uses,
@@ -178,7 +212,8 @@ test('merge-group CodeQL requires complete, matching evidence and rejects newly 
     revision: string,
     commit: string,
     results: object[],
-    language = 'actions'
+    language = 'actions',
+    run: object = {}
   ) => {
     const path = join(root, `merge-group-codeql-1-${revision}-${language}`);
     mkdirSync(path, { recursive: true });
@@ -201,7 +236,9 @@ test('merge-group CodeQL requires complete, matching evidence and rejects newly 
             },
             automationDetails: { id: `/language:${language}/` },
             invocations: [{ executionSuccessful: true }],
-            results
+            versionControlProvenance: [{ revisionId: commit }],
+            results,
+            ...run
           }
         ]
       })
@@ -250,6 +287,20 @@ test('merge-group CodeQL requires complete, matching evidence and rejects newly 
     );
     writeScan('head', base, [finding]);
     assert.match(verify().stderr, /revision/i);
+    writeScan('head', head, [finding], 'actions', {
+      versionControlProvenance: [{ revisionId: base }]
+    });
+    assert.equal(verify().status, 1, 'SARIF names another revision');
+    assert.match(verify().stderr, /another revision/i);
+    for (const invocations of [
+      [],
+      undefined,
+      [{ executionSuccessful: false }]
+    ]) {
+      writeScan('head', head, [finding], 'actions', { invocations });
+      assert.equal(verify().status, 1, JSON.stringify(invocations));
+      assert.match(verify().stderr, /incomplete/i);
+    }
     writeScan('head', head, [finding, finding]);
     assert.match(verify().stderr, /new CodeQL finding/i);
     writeScan('head', head, [finding]);
@@ -686,7 +737,7 @@ test('shards run the resolved test task, and only the first runs the other check
   }
 });
 
-function resolveChecks(scripts: Record<string, string>) {
+function resolveChecks(scripts: Record<string, string>, gate = 'check') {
   const root = mkdtempSync(join(tmpdir(), 'workflow-resolve-'));
   try {
     writeFileSync(join(root, 'package.json'), JSON.stringify({ scripts }));
@@ -699,7 +750,7 @@ function resolveChecks(scripts: Record<string, string>) {
         cwd: root,
         env: {
           ...process.env,
-          GATE_SCRIPT: 'check',
+          GATE_SCRIPT: gate,
           FALLBACK: '["lint","test"]',
           GITHUB_OUTPUT: output
         },

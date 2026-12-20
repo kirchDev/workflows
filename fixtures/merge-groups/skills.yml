@@ -17,6 +17,7 @@ jobs:
     with:
       node-version: '26'
       fetch-depth: 0
+      gate-script: verify
       test-shards: '[1, 2]'
 
   codeql:
