@@ -70,7 +70,7 @@ Bodies contain **Bitwarden secret ids** (`df8b447a-…`): vault identifiers, not
 
 A **body** is `.github/workflows/_<name>.yml`, triggered only by `on: workflow_call`. A **stub** is `.github/workflows/<name>.yml` in the calling repo: it carries the real trigger and only `uses:` the body.
 
-This repo's stubs carry the same filenames and call by local path (`./.github/workflows/_<name>.yml`), so a broken body fails here first. Self-stubs exist for `_ci-check`, `_ci-gradle` (`gradle-smoke.yml` over `fixtures/gradle`), `_codeql`, `_fast-forward-queue`, `_promotion-pr`, `_queue-branch`, `_release-owned-files` and `_skills-update`. Every other body first runs in a calling repo.
+This repo's stubs carry the same filenames and call by local path (`./.github/workflows/_<name>.yml`), so a broken body fails here first. Self-stubs exist for `_ci-check`, `_ci-gradle` (`gradle-smoke.yml` over `fixtures/gradle`), `_codeql`, `_promotion-pr`, `_release-owned-files` and `_skills-update`. Every other body first runs in a calling repo.
 
 Rules at the boundary:
 
