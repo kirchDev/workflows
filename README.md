@@ -271,11 +271,13 @@ The binaries are static musl builds, so they run in any container and on any run
 >       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 > ```
 
-**Keep the key in an environment.** `_release-please.yml`, `_open-regenerated-pr.yml`, `_skills-update.yml` and `_publish-goreleaser.yml` take an optional `environment`. The job then runs in that environment of the calling repo and reads `RELEASE_APP_PRIVATE_KEY`, or `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE`, from it. The caller passes no secret, because GitHub does not let one pass an environment's secrets on ([ADR-0013](docs/99.adr/0013-read-keys-from-an-environment-the-caller-names.md)):
+**Keep the key in an environment.** `_release-please.yml`, `_open-regenerated-pr.yml`, `_skills-update.yml` and `_publish-goreleaser.yml` take an optional `environment`. The job then runs in that environment of the calling repo and reads `RELEASE_APP_PRIVATE_KEY`, or `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE`, from it. The caller still passes the secret by name, or it is empty in the body ([GitHub docs](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows), [ADR-0013](docs/99.adr/0013-read-keys-from-an-environment-the-caller-names.md)):
 
 ```yaml
     with:
       environment: release # limited to `main` in the calling repo
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 ```
 
 Create the environment first and limit it to the branches that need it: GitHub creates a missing one on the first run, open to every branch. Without `environment` nothing changes.
