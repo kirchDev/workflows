@@ -2158,6 +2158,42 @@ test('bumpthis guards declared version markers with the existing override label'
   assert.equal(unrelated.status, 0, unrelated.log);
 });
 
+test('bumpthis follows a filter to one array entry and allows the others to change', () => {
+  const lock = (own: string, lib: string) =>
+    `version = 4\n\n[[package]]\nname = "app"\nversion = "${own}"\n\n[[package]]\nname = "lib"\nversion = "${lib}"\n`;
+  for (const key of [
+    "$.package[?@.name == 'app'].version",
+    '$.package[?@.name=="app"].version'
+  ]) {
+    const base = {
+      'bumpthis.json': JSON.stringify({
+        'version-files': [{ path: 'src/Cargo.lock', updater: 'toml', key }]
+      }),
+      'src/Cargo.lock': lock('1.0.0', '1.0.0')
+    };
+    const version = ownedFiles(base, {
+      'src/Cargo.lock': lock('2.0.0', '1.0.0')
+    });
+    assert.equal(version.status, 1, version.log);
+    assert.match(version.log, /::error file=src\/Cargo\.lock::/);
+
+    const dependency = ownedFiles(base, {
+      'src/Cargo.lock': lock('1.0.0', '1.1.0')
+    });
+    assert.equal(dependency.status, 0, dependency.log);
+
+    // A second entry of that name leaves nothing to select, so the file counts whole.
+    const ambiguous = ownedFiles(
+      {
+        ...base,
+        'src/Cargo.lock': `${lock('1.0.0', '1.0.0')}\n[[package]]\nname = "app"\nversion = "0.1.0"\n`
+      },
+      { 'src/Cargo.lock': lock('1.0.0', '1.1.0') }
+    );
+    assert.equal(ambiguous.status, 1, ambiguous.log);
+  }
+});
+
 test('bumpthis protects the whole file when the version selector cannot be followed', () => {
   for (const key of ['$.missing', '$.packages[?@.name == "app"].version']) {
     const config = JSON.stringify({
