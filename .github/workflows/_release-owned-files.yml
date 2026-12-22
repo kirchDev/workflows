@@ -601,18 +601,26 @@ jobs:
               const structured = (format, key) => {
                 if (!key?.startsWith("$")) return whole;
                 const segments = [];
-                const segment = /\.([A-Za-z_$][\w$]*)|\[(?:(0|[1-9]\d*)|"([^"\\]*)"|\x27([^\x27\\]*)\x27)\]/y;
+                const segment = /\.([A-Za-z_$][\w$]*)|\[(?:(0|[1-9]\d*)|"([^"\\]*)"|\x27([^\x27\\]*)\x27|\?@\.([A-Za-z_$][\w$]*) *== *(?:"([^"\\]*)"|\x27([^\x27\\]*)\x27))\]/y;
                 segment.lastIndex = 1;
                 while (segment.lastIndex < key.length) {
                   const match = segment.exec(key);
                   if (!match) return whole;
-                  segments.push(match[2] === undefined ? match[1] ?? match[3] ?? match[4] : Number(match[2]));
+                  if (match[5] !== undefined) segments.push({ field: match[5], equals: match[6] ?? match[7] });
+                  else segments.push(match[2] === undefined ? match[1] ?? match[3] ?? match[4] : Number(match[2]));
                 }
                 if (!segments.length) return whole;
                 const parseDocument = parser(format);
                 return selected((text) => {
                   let value = parseDocument(text);
                   for (const part of segments) {
+                    // `[?@.name == "app"]`: the one array entry it selects.
+                    if (typeof part === "object") {
+                      const found = Array.isArray(value) ? value.filter((entry) => valueAt(entry, [part.field]) === part.equals) : [];
+                      if (found.length !== 1) return;
+                      value = found[0];
+                      continue;
+                    }
                     if (value === null || typeof value !== "object" || Array.isArray(value) !== (typeof part === "number") || !Object.hasOwn(value, part)) return;
                     value = value[part];
                   }
