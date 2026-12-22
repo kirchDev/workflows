@@ -64,7 +64,7 @@ Creating a `stage` branch moves a repo — this one included — to the three-st
 
 **The repo must stay public**: a private repo's reusable workflows are callable only from private repos of the same owner, and the callers span the `kirchDev` org and the personal `TitusKirch` account, public repos included. That is also why `LICENSE` stays MIT and CodeQL is free here.
 
-Bodies contain **Bitwarden secret ids** (`df8b447a-…`): vault identifiers, not secrets — only `BWS_ACCESS_TOKEN` opens them. The id is per owner, so a body picks it from `github.repository_owner`; a wrong id silently resolves for nobody. Owners without Bitwarden in CI pass the App PEM as a secret instead ([ADR-0011](docs/99.adr/0011-accept-the-release-app-pem-as-a-secret-where-bitwarden-is-absent.md), [ADR-0012](docs/99.adr/0012-extend-the-pem-secret-to-the-queue-and-regenerated-pr-bodies.md)).
+Bodies contain **Bitwarden secret ids** (`df8b447a-…`): vault identifiers, not secrets — only `BWS_ACCESS_TOKEN` opens them. The id is per owner, so a body picks it from `github.repository_owner`; a wrong id silently resolves for nobody. Owners without Bitwarden in CI pass the App PEM as a secret instead ([ADR-0011](docs/99.adr/0011-accept-the-release-app-pem-as-a-secret-where-bitwarden-is-absent.md), [ADR-0012](docs/99.adr/0012-extend-the-pem-secret-to-the-queue-and-regenerated-pr-bodies.md)). A repo that keeps the key in an environment passes `environment` instead ([ADR-0013](docs/99.adr/0013-read-keys-from-an-environment-the-caller-names.md)).
 
 ## Bodies and callers
 
