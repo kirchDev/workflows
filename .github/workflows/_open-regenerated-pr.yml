@@ -120,7 +120,7 @@ on:
       environment:
         description: >-
           GitHub environment of the calling repo that holds `RELEASE_APP_PRIVATE_KEY`, e.g.
-          `release`. The caller then passes no secret: the job reads them from
+          `release`. The caller then passes no secret: the job reads it from
           the environment. Empty runs the job without one.
         required: false
         type: string
