@@ -19,5 +19,7 @@ jobs:
   skills-update:
     name: Skills update
     uses: ./.github/workflows/_skills-update.yml
+    with:
+      environment: release
     secrets:
-      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
