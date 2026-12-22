@@ -64,7 +64,7 @@ Creating a `stage` branch moves a repo — this one included — to the three-st
 
 **The repo must stay public**: a private repo's reusable workflows are callable only from private repos of the same owner, and the callers span the `kirchDev` org and the personal `TitusKirch` account, public repos included. That is also why `LICENSE` stays MIT and CodeQL is free here.
 
-Bodies contain **Bitwarden secret ids** (`df8b447a-…`): vault identifiers, not secrets — only `BWS_ACCESS_TOKEN` opens them. The id is per owner, so a body picks it from `github.repository_owner`; a wrong id silently resolves for nobody. Owners without Bitwarden in CI pass the App PEM as a secret instead ([ADR-0011](docs/99.adr/0011-accept-the-release-app-pem-as-a-secret-where-bitwarden-is-absent.md), [ADR-0012](docs/99.adr/0012-extend-the-pem-secret-to-the-queue-and-regenerated-pr-bodies.md)). A repo that keeps the key in an environment passes `environment` instead ([ADR-0013](docs/99.adr/0013-read-keys-from-an-environment-the-caller-names.md)).
+Every key a body needs is a GitHub secret the caller passes by name ([ADR-0014](docs/99.adr/0014-read-every-key-from-github-secrets.md)). A repo that keeps the key in an environment passes `environment` too ([ADR-0013](docs/99.adr/0013-read-keys-from-an-environment-the-caller-names.md)). The body picks the App client id, a public identifier, from `github.repository_owner`. Only `sirargonNet` and `kirch-ostendorf` call the queue bodies.
 
 ## Bodies and callers
 
@@ -120,7 +120,6 @@ All 25 repos call the bodies. A migration PR carries each trap's fix in the same
 | `discord-bot`                                                           | The gate runs `typecheck`, which needs the Prisma client and a `DATABASE_URL`                        | Pass both through the `install` input                                       |
 | `terraform-provider-laravelforge`                                       | `_ci-go.yml` brings `golangci-lint`                                                                  | Fix its findings                                                            |
 | `discord-presence-bot`                                                  | Gains `validate-secrets` and a deploy                                                                | Add the call with its four `PROD_FORGE_*` secrets                           |
-| `linear-github-sync`                                                    | Its inline `deploy` becomes `_deploy-wrangler.yml`                                                   | Rewrite the comment forbidding exactly that                                 |
 | `TitusKirch/TitusKirch`                                                 | The README render assertion needs a token the gate does not hand out                                 | Keep it as a job beside the `_ci-check.yml` caller                          |
 
 **Fix, not port:** `coverage-report`, `vite-plugin-iconify-bundle` and `TitusKirch/hike-recap` carry a 189-line queue copy without the App-token steps; `forgemap` and `envprism` lack the prerelease-version fix.

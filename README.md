@@ -56,10 +56,10 @@ Then delete the body that used to live in that file. Nothing else moves. List `s
 
 A **body** is prefixed with `_` and runs only via `workflow_call`. Anything without the prefix is an ordinary workflow — including this repo's own stubs.
 
-28 bodies in six groups: **branch flow** (`_promotion-pr.yml`, `_queue-branch.yml`, `_fast-forward-queue.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`, `_publish-rust-binaries.yml`), **deploying** (`_deploy-forge.yml`, `_deploy-wrangler.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
+27 bodies in six groups: **branch flow** (`_promotion-pr.yml`, `_queue-branch.yml`, `_fast-forward-queue.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`, `_publish-rust-binaries.yml`), **deploying** (`_deploy-forge.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
 
 <details>
-<summary>All 28 bodies, and why <code>ci.yml</code> is not one of them</summary>
+<summary>All 27 bodies, and why <code>ci.yml</code> is not one of them</summary>
 
 | Body                      | What it does                                            | Status      |
 | :------------------------ | :------------------------------------------------------ | :---------- |
@@ -73,7 +73,6 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 | `_publish-goreleaser.yml` | Signed Terraform provider artifacts                     | ✅ reusable |
 | `_publish-rust-binaries.yml` | Static Linux binaries of a Rust CLI, with SHA-256 checksums, on its release | ✅ reusable |
 | `_deploy-forge.yml`       | Laravel Forge deployment, with a `validate-secrets` job  | ✅ reusable |
-| `_deploy-wrangler.yml`    | Cloudflare Workers deployment via Wrangler               | ✅ reusable |
 | `_ci-check.yml`           | The gate 11 repos run, derived from `package.json`       | ✅ reusable |
 | `_verified.yml`           | Has this tree already passed? — outputs `skip`           | ✅ reusable |
 | `_record-verified.yml`    | Marks a tree verified once the caller's jobs are green   | ✅ reusable |
@@ -96,7 +95,7 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 
 Two bodies were written **ahead of their second caller**, against this repo's usual rule. `app` has Lighthouse and no E2E; `gildstone` has E2E — already as a local `workflow_call` body — and no Lighthouse. They are the same gattung (Laravel plus a JS frontend), so each holds the half the other is missing. `oggsbreinig` is a third repo of that shape with no `ci.yml` yet, and `saas-template` exists to produce more. Waiting there would mean the third repo starts by copying eighty lines.
 
-What stays repo-owned: `infrastructure`'s `plan` and `apply` — every other deploy calls `_deploy-forge.yml` or `_deploy-wrangler.yml`.
+What stays repo-owned: `infrastructure`'s `plan` and `apply` — and `linear-github-sync`'s Cloudflare Workers deploy. Laravel Forge deploys call `_deploy-forge.yml`.
 
 </details>
 
@@ -134,7 +133,6 @@ Both derive what the old copies configured by hand:
 | Value | Old copies | Body |
 | :--- | :--- | :--- |
 | Integration branch | `env: INTEGRATION_BRANCH`, kept in step with the trigger by hand | read off the PR's base, or resolved from whether `dev` exists |
-| Bitwarden secret id | a literal per owner, wrong in four repos | `github.repository_owner` |
 | Queue branch prefix | `env:` in every copy, identical in all 47 | fixed in the body — estate policy, never per-repo |
 | Expected checks | whatever happened to be visible | the required status checks on the integration branch |
 
@@ -159,7 +157,7 @@ jobs:
     with:
       pr: ${{ inputs.pr }}
     secrets:
-      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+      QUEUE_APP_PRIVATE_KEY: ${{ secrets.QUEUE_APP_PRIVATE_KEY }}
 ```
 
 > [!IMPORTANT]
@@ -167,27 +165,17 @@ jobs:
 
 </details>
 
-The App follows the owner: `kirchDev` and `TitusKirch` run under the kirchDev Queue App, `sirargonNet` and `kirch-ostendorf` under the Kirch & Ostendorf Queue App — separate from their Release App, because the queue identity is the merge-gate bypass. Those two owners have no Bitwarden in CI, so their stubs pass the PEM instead of `BWS_ACCESS_TOKEN`, and the bodies fail with an error if it is missing or empty ([ADR-0012](docs/99.adr/0012-extend-the-pem-secret-to-the-queue-and-regenerated-pr-bodies.md)):
-
-```yaml
-    secrets:
-      QUEUE_APP_PRIVATE_KEY: ${{ secrets.QUEUE_APP_PRIVATE_KEY }}
-```
-
-`_open-regenerated-pr.yml` and `_skills-update.yml` open their PR under the owner's Release App the same way: those two owners pass `RELEASE_APP_PRIVATE_KEY` (and may leave out `app-id` where the body has one).
+Only `sirargonNet` and `kirch-ostendorf` land through a queue. Both run under the Kirch & Ostendorf Queue App — separate from their Release App, because the queue identity is the merge-gate bypass — and pass its PEM as `QUEUE_APP_PRIVATE_KEY`. The bodies fail with an error if the key is missing or empty, or if another owner calls them ([ADR-0014](docs/99.adr/0014-read-every-key-from-github-secrets.md)).
 
 ## 🔐 Reference policy & secrets
 
-**Callers pin a commit SHA**, with the version as a trailing comment — the same way this repo pins `actions/checkout` and `bitwarden/sm-action`. Moving tags are published and work: every release moves `v<major>` onto itself, so `@v0` follows the newest `v0.x.y` exactly as `actions/checkout@v7` does. The stubs use a SHA anyway, and Dependabot raises the bumps — the alias exists for callers who want the other trade.
+**Callers pin a commit SHA**, with the version as a trailing comment — the same way this repo pins `actions/checkout` and `actions/create-github-app-token`. Moving tags are published and work: every release moves `v<major>` onto itself, so `@v0` follows the newest `v0.x.y` exactly as `actions/checkout@v7` does. The stubs use a SHA anyway, and Dependabot raises the bumps — the alias exists for callers who want the other trade.
 
-That review gate is the point. `queue-branch.yml` and `fast-forward-queue.yml` read a PEM from Bitwarden and mint a GitHub App token whose entire purpose is bypassing merge gates on integration branches. On a moving ref, write access to this repo would be unreviewed write access to every repo in the estate.
+That review gate is the point. `queue-branch.yml` and `fast-forward-queue.yml` take a PEM and mint a GitHub App token whose entire purpose is bypassing merge gates on integration branches. On a moving ref, write access to this repo would be unreviewed write access to every repo in the estate.
 
 **Secrets are named, never inherited.** A stub passes exactly what its body needs, one key at a time — as the queue and release stubs on this page do. `secrets: inherit` would hand a body everything the calling repo holds — including secrets added long after anyone read the stub.
 
-> [!NOTE]
-> The Bitwarden **secret ids** in the workflow bodies are vault identifiers, not credentials: they name an entry that only `BWS_ACCESS_TOKEN` can open, and that token is a GitHub secret which never appears in a file.
->
-> The id differs per owner, so every body derives it from `github.repository_owner` rather than carrying a literal. That is not tidiness: as a literal it was wrong in **four repos for the Queue App and two more for the Release App** — a mismatch resolves for nobody, silently, until someone dispatches the workflow. Deriving it makes the error impossible.
+**Every key is a GitHub secret of the calling repo**, best kept in an environment ([ADR-0014](docs/99.adr/0014-read-every-key-from-github-secrets.md)). The App client ids in the bodies are public identifiers, not credentials.
 
 ## 🔍 CodeQL
 
@@ -216,8 +204,10 @@ jobs:
       contents: write
       pull-requests: write
     uses: kirchDev/workflows/.github/workflows/_release-please.yml@9f3c1a2 # v0.1.0
+    with:
+      environment: release # limited to `main` in the calling repo
     secrets:
-      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
   publish:
     needs: release-please
@@ -263,13 +253,7 @@ curl -fsSL "$base/SHA256SUMS" | sha256sum -c --ignore-missing
 
 The binaries are static musl builds, so they run in any container and on any runner without a glibc floor; a crate that links a C library needs rustls or a vendored build. The build uses `--locked`, and `cargo install` from source is unaffected. `SHA256SUMS` is uploaded last, and a release that already carries it is never replaced, so a pinned checksum stays valid. Releases have to stay mutable until the job finishes — with GitHub's immutable releases on, the upload is refused.
 
-> [!IMPORTANT]
-> `sirargonNet` and `kirch-ostendorf` have no Bitwarden access in CI, so their callers pass the Kirch & Ostendorf Release App's PEM directly and skip `BWS_ACCESS_TOKEN`. The body then never touches Bitwarden, and fails with an error if the secret is missing or empty ([ADR-0011](docs/99.adr/0011-accept-the-release-app-pem-as-a-secret-where-bitwarden-is-absent.md)):
->
-> ```yaml
->     secrets:
->       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-> ```
+`_release-please.yml`, `_open-regenerated-pr.yml` and `_skills-update.yml` all act as the owner's Release App, so each caller passes that App's PEM as `RELEASE_APP_PRIVATE_KEY`. `sirargonNet` and `kirch-ostendorf` may leave out `app-id` of `_open-regenerated-pr.yml`.
 
 **Keep the key in an environment.** `_release-please.yml`, `_open-regenerated-pr.yml`, `_skills-update.yml` and `_publish-goreleaser.yml` take an optional `environment`. The job then runs in that environment of the calling repo and reads `RELEASE_APP_PRIVATE_KEY`, or `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE`, from it. The caller still passes the secret by name, or it is empty in the body ([GitHub docs](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows), [ADR-0013](docs/99.adr/0013-read-keys-from-an-environment-the-caller-names.md)):
 
@@ -314,10 +298,10 @@ Which body a repo composes on:
 | :--- | ---: | :--- | :--- |
 | nothing | 10 | — | — |
 | npm | 4 | `_publish-npm.yml` | `tag-name`, `NPM_TOKEN` |
-| Terraform registry | 5 | `_publish-goreleaser.yml` | `tag-name`, and `environment` or `BWS_ACCESS_TOKEN` |
+| Terraform registry | 5 | `_publish-goreleaser.yml` | `tag-name`, `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` |
 | Rust CLI binaries on the GitHub release | 1 | `_publish-rust-binaries.yml` | `tag-name` |
 | Laravel Forge | 2 | `_deploy-forge.yml` | `forge_*`, mapped from `<PREFIX>_FORGE_*` |
-| Cloudflare Workers | 1 | `_deploy-wrangler.yml` | `BWS_ACCESS_TOKEN` |
+| Cloudflare Workers | 1 | own job | — |
 | `infrastructure` | 1 | own job | — |
 
 > [!IMPORTANT]
