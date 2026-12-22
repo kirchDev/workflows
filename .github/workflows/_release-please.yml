@@ -55,7 +55,7 @@ on:
         required: false
       RELEASE_APP_PRIVATE_KEY:
         description: >-
-          The Release App's PEM, passed by the caller or read from `environment`.
+          The Release App's PEM, passed by the caller, also when it lives in `environment`.
           When set, Bitwarden is skipped.
         required: false
     outputs:
@@ -86,7 +86,8 @@ jobs:
   release-please:
     name: Run release-please
     runs-on: ${{ inputs.runner }}
-    # A caller cannot pass an environment's secrets, so this job has to run in it.
+    # An environment secret reaches only a job that runs in the environment, and
+    # only if the caller passes it by name.
     # An empty name means no environment. No deployment entry: nothing is deployed.
     environment:
       name: ${{ inputs.environment }}

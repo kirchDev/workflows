@@ -44,7 +44,7 @@ on:
         required: false
       GPG_PRIVATE_KEY:
         description: >-
-          The GPG signing key, passed by the caller or read from `environment`.
+          The GPG signing key, passed by the caller, also when it lives in `environment`.
           When set, Bitwarden is skipped.
         required: false
       GPG_PASSPHRASE:
@@ -57,7 +57,8 @@ jobs:
     # Publishing must never run in a pull-request or workflow_run context.
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'release'
     runs-on: ${{ inputs.runner }}
-    # A caller cannot pass an environment's secrets, so this job has to run in it.
+    # An environment secret reaches only a job that runs in the environment, and
+    # only if the caller passes it by name.
     # An empty name means no environment. No deployment entry: nothing is deployed.
     environment:
       name: ${{ inputs.environment }}

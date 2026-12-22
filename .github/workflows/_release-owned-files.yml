@@ -86,6 +86,8 @@ name: Release-owned files (reusable)
 # A native bumpthis config on the base branch takes precedence. It supplies
 # changelog destinations, version files and marker files. A selector the
 # check cannot resolve falls back to protecting the whole file.
+# The `package.json` and `Cargo.toml` at a component root and the crate's entry in
+# `Cargo.lock` need no config entry: bumpthis discovers and writes them itself.
 #
 # ADDING A MISSING FILE PASSES — that is how a release tool is onboarded on
 # `dev`. Modifying or deleting an existing one fails, unless the pull request
@@ -702,6 +704,34 @@ jobs:
                 const entries = valueAt(tree, ["package"]);
                 return (Array.isArray(entries) ? entries : []).filter((entry) => names.includes(valueAt(entry, ["name"]))).map((entry) => [valueAt(entry, ["name"]), valueAt(entry, ["version"]) ?? null]);
               });
+
+            // bumpthis also writes the package manifests it discovers at a
+            // component root, together with their lockfile entry, without a
+            // `version-files` entry naming them.
+            if (bumpthisConfig) {
+              const configured = new Set(owned.map((rule) => rule.file));
+              const discovered = (file, part, what) => {
+                if (!configured.has(file)) own(file, part, what, "bumpthis writes the package manifests it discovers");
+              };
+              const components = Object.entries(config.components ?? {});
+              const lockfiles = new Map();
+              for (const [component, settings] of components.length ? components : [[".", {}]]) {
+                const root = path.normalize(settings.path ?? component);
+                if (show(POLICY, path.join(root, "package.json")) !== null)
+                  discovered(path.join(root, "package.json"), json(["version"]), "the package version");
+                const file = path.join(root, "Cargo.toml");
+                const text = show(POLICY, file);
+                if (text === null) continue;
+                const name = valueAt(parse(text), ["package", "name"]);
+                const names = typeof name === "string" ? [name] : [];
+                discovered(file, cargoManifest(names), "the crate version");
+                // The lockfile sits at the workspace root, at or above the crate.
+                let folder = root;
+                while (show(POLICY, path.join(folder, "Cargo.lock")) === null && folder !== ".") folder = path.dirname(folder);
+                lockfiles.set(path.join(folder, "Cargo.lock"), [...(lockfiles.get(path.join(folder, "Cargo.lock")) ?? []), ...names]);
+              }
+              for (const [file, names] of lockfiles) discovered(file, cargoLock(names), "the entry of a crate this release bumps");
+            }
 
             const defaults = { ...config };
             delete defaults.packages;

@@ -8,13 +8,16 @@ on:
       - main
 
 jobs:
+  # The Release App key comes from the `release` environment, which admits only
+  # main. A called workflow sees an environment secret only if the caller names it.
   release:
     name: Bumpthis release
     permissions:
       contents: read
       pull-requests: read
-    uses: kirchDev/bumpthis/.github/workflows/reusable-release.yml@cafc688f4cbcf7c846bf9f1d3618b50c8e55f558 # bumpthis-v0.8.0
+    uses: kirchDev/bumpthis/.github/workflows/reusable-release.yml@3b1af2c628e6a3e866888f04c92463b825495399 # bumpthis-v0.10.0
     with:
-      cli-tag: bumpthis-v0.8.0
+      cli-tag: bumpthis-v0.10.0
+      environment: release
     secrets:
-      BWS_ACCESS_TOKEN: ${{ secrets.BWS_ACCESS_TOKEN }}
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}

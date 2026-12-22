@@ -2099,6 +2099,39 @@ test('bumpthis protects the selected version field and allows dependency edits',
   assert.equal(dependency.status, 0, dependency.log);
 });
 
+test('bumpthis protects the manifests it discovers without a config entry', () => {
+  const lock = (own: string, lib: string) =>
+    `version = 4\n\n[[package]]\nname = "crate"\nversion = "${own}"\n\n[[package]]\nname = "lib"\nversion = "${lib}"\n`;
+  const crate = (version: string, lib: string) =>
+    `[package]\nname = "crate"\nversion = "${version}"\n\n[dependencies]\nlib = "${lib}"\n`;
+  for (const [config, root] of [
+    ['draft = false\n', ''],
+    ['[components.crate]\npath = "crates/crate"\n', 'crates/crate/']
+  ] as const) {
+    const base = {
+      'bumpthis.toml': config,
+      'Cargo.lock': lock('1.0.0', '1.0.0'),
+      [`${root}Cargo.toml`]: crate('1.0.0', '1'),
+      [`${root}package.json`]: '{"version":"1.0.0","dependencies":{"a":"^1"}}'
+    };
+    for (const [file, text] of [
+      ['Cargo.lock', lock('2.0.0', '1.0.0')],
+      [`${root}Cargo.toml`, crate('2.0.0', '1')],
+      [`${root}package.json`, '{"version":"2.0.0","dependencies":{"a":"^1"}}']
+    ] as const) {
+      const rejected = ownedFiles(base, { [file]: text });
+      assert.equal(rejected.status, 1, rejected.log);
+      assert.ok(rejected.log.includes(`::error file=${file}::`), rejected.log);
+    }
+    const dependencies = ownedFiles(base, {
+      'Cargo.lock': lock('1.0.0', '1.1.0'),
+      [`${root}Cargo.toml`]: crate('1.0.0', '1.1'),
+      [`${root}package.json`]: '{"version":"1.0.0","dependencies":{"a":"^2"}}'
+    });
+    assert.equal(dependencies.status, 0, dependencies.log);
+  }
+});
+
 test('bumpthis guards declared version markers with the existing override label', () => {
   const base = {
     'bumpthis.toml':
