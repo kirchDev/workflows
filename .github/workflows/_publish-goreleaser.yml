@@ -5,8 +5,7 @@ name: Publish GoReleaser (reusable)
 # Reusable body for the three Terraform providers. The caller runs it after
 # `_release-please.yml`, gated on that body's `release-created` output.
 #
-# The three copies this replaces differed in four to six lines: two action pins
-# and a comment naming the wrong Bitwarden project. Nothing else.
+# The three copies this replaces differed in four to six lines.
 on:
   workflow_call:
     inputs:
@@ -37,18 +36,11 @@ on:
         type: string
         default: ''
     secrets:
-      # All optional, but either the GPG pair or the Bitwarden token must be set —
-      # the resolve step fails with an error naming what is missing.
-      BWS_ACCESS_TOKEN:
-        description: Bitwarden Secrets Manager access token — opens the GPG signing key.
-        required: false
       GPG_PRIVATE_KEY:
-        description: >-
-          The GPG signing key, passed by the caller, also when it lives in `environment`.
-          When set, Bitwarden is skipped.
+        description: The GPG signing key, passed by the caller, also when it lives in `environment`.
         required: false
       GPG_PASSPHRASE:
-        description: Passphrase of `GPG_PRIVATE_KEY`; required with it.
+        description: Passphrase of `GPG_PRIVATE_KEY`.
         required: false
 
 jobs:
@@ -95,46 +87,22 @@ jobs:
           cache: true
 
       # Secrets cannot appear in `if:`, so only whether each is set leaves here.
-      # A key without its passphrase must not fall back to Bitwarden silently.
-      - name: Resolve the GPG key source
-        id: gpg
+      - name: Check the GPG key
         env:
           HAS_KEY: ${{ secrets.GPG_PRIVATE_KEY != '' }}
           HAS_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE != '' }}
-          HAS_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
         run: |
-          set -euo pipefail
-          if [ "$HAS_KEY" = 'true' ] && [ "$HAS_PASSPHRASE" = 'true' ]; then
-            source='secret'
-          elif [ "$HAS_KEY" = 'true' ]; then
-            echo "::error::GPG_PRIVATE_KEY is set but GPG_PASSPHRASE is not (or is empty)."
-            exit 1
-          elif [ "$HAS_BWS" = 'true' ]; then
-            source='bitwarden'
-          else
-            echo "::error::Neither GPG_PRIVATE_KEY nor BWS_ACCESS_TOKEN is set (or one is empty) — the GPG key cannot be read."
+          if [ "$HAS_KEY" != 'true' ] || [ "$HAS_PASSPHRASE" != 'true' ]; then
+            echo "::error::GPG_PRIVATE_KEY or GPG_PASSPHRASE is not set (or empty) — the provider cannot be signed."
             exit 1
           fi
-          echo "key-source=$source" >> "$GITHUB_OUTPUT"
-
-      # The same key for every provider: in Bitwarden SM (project: kirchDev-ci),
-      # and in the `release` environment of a repo that has moved off it.
-      - name: Fetch GPG signing secrets from Bitwarden
-        if: steps.gpg.outputs.key-source == 'bitwarden'
-        uses: bitwarden/sm-action@1238aae8fc64b212641190a9227c8a734ab1a793 # v3.0.1
-        with:
-          access_token: ${{ secrets.BWS_ACCESS_TOKEN }}
-          cloud_region: eu
-          secrets: |
-            9112a29e-4a70-4c88-a6a7-b462014541e4 > GPG_PRIVATE_KEY
-            aa38c7e5-6d49-4204-a42b-b4620144bcc9 > GPG_PASSPHRASE
 
       - name: Import GPG key
         id: import_gpg
         uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
         with:
-          gpg_private_key: ${{ steps.gpg.outputs.key-source == 'secret' && secrets.GPG_PRIVATE_KEY || env.GPG_PRIVATE_KEY }}
-          passphrase: ${{ steps.gpg.outputs.key-source == 'secret' && secrets.GPG_PASSPHRASE || env.GPG_PASSPHRASE }}
+          gpg_private_key: ${{ secrets.GPG_PRIVATE_KEY }}
+          passphrase: ${{ secrets.GPG_PASSPHRASE }}
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0

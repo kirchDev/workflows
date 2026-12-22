@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import {
   mkdtempSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   rmSync,
   writeFileSync
@@ -3519,34 +3520,75 @@ test('a job that reads the App or GPG key runs in the environment a caller names
   }
 });
 
-test('a passed GPG key wins over Bitwarden, and an incomplete pair stops the build', () => {
-  const root = mkdtempSync(join(tmpdir(), 'workflow-gpg-'));
-  const resolve = (key: boolean, passphrase: boolean, bws: boolean) => {
-    const output = join(root, 'output');
-    writeFileSync(output, '');
-    const run = spawnSync(
+test('a missing or half-set GPG key stops the build', () => {
+  const check = (key: boolean, passphrase: boolean) =>
+    spawnSync(
       'bash',
-      ['-c', script('Resolve the GPG key source', '_publish-goreleaser.yml')],
+      ['-c', script('Check the GPG key', '_publish-goreleaser.yml')],
       {
         encoding: 'utf8',
         env: {
           PATH: process.env.PATH,
-          GITHUB_OUTPUT: output,
           HAS_KEY: String(key),
-          HAS_PASSPHRASE: String(passphrase),
-          HAS_BWS: String(bws)
+          HAS_PASSPHRASE: String(passphrase)
         }
       }
     );
-    return run.status === 0 ? readFileSync(output, 'utf8').trim() : run.stdout;
+  assert.equal(check(true, true).status, 0);
+  for (const [key, passphrase] of [
+    [true, false],
+    [false, true],
+    [false, false]
+  ]) {
+    const run = check(key, passphrase);
+    assert.equal(run.status, 1);
+    assert.match(run.stdout, /::error::GPG_PRIVATE_KEY or GPG_PASSPHRASE/);
+  }
+});
+
+test('the queue bodies serve sirargonNet and kirch-ostendorf only, and name a missing key', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-queue-app-'));
+  const step = 'Resolve the Queue App for this owner';
+  const resolve = (file: string, owner: string, key: boolean) => {
+    const output = join(root, 'output');
+    writeFileSync(output, '');
+    const run = spawnSync('bash', ['-c', script(step, file)], {
+      encoding: 'utf8',
+      env: {
+        PATH: process.env.PATH,
+        GITHUB_OUTPUT: output,
+        OWNER: owner,
+        HAS_KEY: String(key)
+      }
+    });
+    return `${run.stdout}${readFileSync(output, 'utf8')}`;
   };
   try {
-    assert.equal(resolve(true, true, true), 'key-source=secret');
-    assert.equal(resolve(true, true, false), 'key-source=secret');
-    assert.equal(resolve(false, false, true), 'key-source=bitwarden');
-    assert.match(resolve(true, false, true), /::error::.*GPG_PASSPHRASE/);
-    assert.match(resolve(false, false, false), /::error::Neither/);
+    for (const file of ['_queue-branch.yml', '_fast-forward-queue.yml']) {
+      for (const owner of ['sirargonNet', 'kirch-ostendorf']) {
+        const ok = resolve(file, owner, true);
+        assert.match(ok, /client-id=Iv23lioZSnh6q5mPAE6O/);
+        assert.doesNotMatch(ok, /cannot be read|has no Queue App/);
+        assert.match(
+          resolve(file, owner, false),
+          /QUEUE_APP_PRIVATE_KEY is not set/
+        );
+      }
+      assert.match(
+        resolve(file, 'kirchDev', true),
+        /kirchDev has no Queue App/
+      );
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('no body reads Bitwarden', () => {
+  for (const file of readdirSync('.github/workflows'))
+    assert.doesNotMatch(
+      readFileSync(`.github/workflows/${file}`, 'utf8'),
+      /BWS_|bitwarden/i,
+      file
+    );
 });

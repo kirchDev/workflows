@@ -4,7 +4,7 @@
 
 `workflows` holds the **reusable GitHub Actions workflow bodies** called by every other repository in the kirchDev estate. It is not a runtime package, but it is load-bearing in a way a template never was: a caller pins a ref here and executes whatever that ref contains, inside the caller's own repository.
 
-Two of the bodies — `queue-branch.yml` and `fast-forward-queue.yml` — read a PEM from Bitwarden and mint a GitHub App token whose purpose is to bypass merge gates. A flaw in those has estate-wide reach, which is why callers pin every body to a commit SHA rather than a moving tag.
+Two of the bodies — `queue-branch.yml` and `fast-forward-queue.yml` — take a PEM and mint a GitHub App token whose purpose is to bypass merge gates. A flaw in those reaches every repo that lands through a queue, which is why callers pin every body to a commit SHA rather than a moving tag.
 
 The supported "version" is the **tip of `main`** plus whatever tags callers currently pin. A fix ships as a new tag; callers pick it up via a Dependabot bump.
 
