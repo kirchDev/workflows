@@ -98,15 +98,9 @@ on:
         type: string
         default: ''
     secrets:
-      # Both optional, but one of them must be set once there is a PR to open —
-      # the resolve step fails with an error naming which one.
-      BWS_ACCESS_TOKEN:
-        description: Bitwarden Secrets Manager access token — opens the Release App PEM.
-        required: false
       RELEASE_APP_PRIVATE_KEY:
         description: >-
           The Release App's PEM, passed by the caller, also when it lives in `environment`.
-          When set, Bitwarden is skipped.
         required: false
 
 # One refresh per repo at a time. Not keyed on the ref: the target branch is
@@ -224,48 +218,23 @@ jobs:
         env:
           OWNER: ${{ github.repository_owner }}
           HAS_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY != '' }}
-          HAS_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
         run: |
           set -euo pipefail
-          pem_id=''
           case "$OWNER" in
-            kirchDev)
-              client_id='Iv23li3hNqtsZ8fDlwqH'
-              pem_id='3a3459f0-c986-4ff3-a36b-b4550012d41e'
-              ;;
             sirargonNet | kirch-ostendorf)
               client_id='Iv23limtBZRLTqgEo3hn'
               ;;
             *)
               client_id='Iv23li3hNqtsZ8fDlwqH'
-              pem_id='29f8317d-29f7-46af-834b-b4550012d477'
               ;;
           esac
 
-          if [ "$HAS_KEY" = 'true' ]; then
-            source='secret'
-          elif [ -z "$pem_id" ]; then
-            echo "::error::$OWNER has no Release App PEM in Bitwarden — pass it as the RELEASE_APP_PRIVATE_KEY secret."
+          if [ "$HAS_KEY" != 'true' ]; then
+            echo "::error::RELEASE_APP_PRIVATE_KEY is not set (or empty) — the Release App key cannot be read."
             exit 1
-          elif [ "$HAS_BWS" != 'true' ]; then
-            echo "::error::Neither RELEASE_APP_PRIVATE_KEY nor BWS_ACCESS_TOKEN is set (or one is empty) — the App key cannot be read."
-            exit 1
-          else
-            source='bitwarden'
           fi
 
           echo "client-id=$client_id" >> "$GITHUB_OUTPUT"
-          echo "pem-id=$pem_id" >> "$GITHUB_OUTPUT"
-          echo "key-source=$source" >> "$GITHUB_OUTPUT"
-
-      - name: Fetch App PEM from Bitwarden
-        if: steps.app.outputs.key-source == 'bitwarden'
-        uses: bitwarden/sm-action@1238aae8fc64b212641190a9227c8a734ab1a793 # v3.0.1
-        with:
-          access_token: ${{ secrets.BWS_ACCESS_TOKEN }}
-          cloud_region: eu
-          secrets: |
-            ${{ steps.app.outputs.pem-id }} > RELEASE_APP_PEM
 
       - name: Mint the App token
         id: app-token
@@ -273,7 +242,7 @@ jobs:
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ steps.app.outputs.client-id }}
-          private-key: ${{ steps.app.outputs.key-source == 'secret' && secrets.RELEASE_APP_PRIVATE_KEY || env.RELEASE_APP_PEM }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 
       # `sign-commits: true` writes the commit through the API, which GitHub
       # signs server-side — both protected branches reject an unsigned one.
