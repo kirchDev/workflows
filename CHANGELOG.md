@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.27.0 (2026-12-22)
+
+## Features
+
+- read the app and signing keys from an environment the caller names
+
 # 0.26.0 (2026-12-20)
 
 ## Features
