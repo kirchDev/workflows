@@ -39,6 +39,14 @@ on:
         required: false
         type: boolean
         default: false
+      environment:
+        description: >-
+          GitHub environment of the calling repo that holds `RELEASE_APP_PRIVATE_KEY`, e.g.
+          `release`. The caller then passes no secret: the job reads it from
+          the environment. Empty runs the job without one.
+        required: false
+        type: string
+        default: ''
     secrets:
       # Both optional, but one of them must be set — the resolve step below
       # fails with an error naming which one, instead of minting with no key.
@@ -47,7 +55,7 @@ on:
         required: false
       RELEASE_APP_PRIVATE_KEY:
         description: >-
-          The Release App's PEM, for owners whose CI has no Bitwarden access.
+          The Release App's PEM, passed by the caller or read from `environment`.
           When set, Bitwarden is skipped.
         required: false
     outputs:
@@ -78,6 +86,11 @@ jobs:
   release-please:
     name: Run release-please
     runs-on: ${{ inputs.runner }}
+    # A caller cannot pass an environment's secrets, so this job has to run in it.
+    # An empty name means no environment. No deployment entry: nothing is deployed.
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
     permissions:
       contents: write
       pull-requests: write

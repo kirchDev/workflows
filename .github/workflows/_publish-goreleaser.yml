@@ -28,10 +28,28 @@ on:
         required: false
         type: number
         default: 20
+      environment:
+        description: >-
+          GitHub environment of the calling repo that holds `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE`, e.g.
+          `release`. The caller then passes no secret: the job reads them from
+          the environment. Empty runs the job without one.
+        required: false
+        type: string
+        default: ''
     secrets:
+      # All optional, but either the GPG pair or the Bitwarden token must be set —
+      # the resolve step fails with an error naming what is missing.
       BWS_ACCESS_TOKEN:
         description: Bitwarden Secrets Manager access token — opens the GPG signing key.
-        required: true
+        required: false
+      GPG_PRIVATE_KEY:
+        description: >-
+          The GPG signing key, passed by the caller or read from `environment`.
+          When set, Bitwarden is skipped.
+        required: false
+      GPG_PASSPHRASE:
+        description: Passphrase of `GPG_PRIVATE_KEY`; required with it.
+        required: false
 
 jobs:
   goreleaser:
@@ -39,6 +57,11 @@ jobs:
     # Publishing must never run in a pull-request or workflow_run context.
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'release'
     runs-on: ${{ inputs.runner }}
+    # A caller cannot pass an environment's secrets, so this job has to run in it.
+    # An empty name means no environment. No deployment entry: nothing is deployed.
+    environment:
+      name: ${{ inputs.environment }}
+      deployment: false
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
       # GoReleaser uploads the built artifacts onto the release it builds from.
@@ -70,10 +93,33 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      # GPG signing key + passphrase live in Bitwarden SM (project: kirchDev-ci),
-      # same flow as the Release App PEM. Shared by all three providers — unlike
-      # the App PEMs these are not per-owner, since only kirchDev ships providers.
+      # Secrets cannot appear in `if:`, so only whether each is set leaves here.
+      # A key without its passphrase must not fall back to Bitwarden silently.
+      - name: Resolve the GPG key source
+        id: gpg
+        env:
+          HAS_KEY: ${{ secrets.GPG_PRIVATE_KEY != '' }}
+          HAS_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE != '' }}
+          HAS_BWS: ${{ secrets.BWS_ACCESS_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          if [ "$HAS_KEY" = 'true' ] && [ "$HAS_PASSPHRASE" = 'true' ]; then
+            source='secret'
+          elif [ "$HAS_KEY" = 'true' ]; then
+            echo "::error::GPG_PRIVATE_KEY is set but GPG_PASSPHRASE is not (or is empty)."
+            exit 1
+          elif [ "$HAS_BWS" = 'true' ]; then
+            source='bitwarden'
+          else
+            echo "::error::Neither GPG_PRIVATE_KEY nor BWS_ACCESS_TOKEN is set (or one is empty) — the GPG key cannot be read."
+            exit 1
+          fi
+          echo "key-source=$source" >> "$GITHUB_OUTPUT"
+
+      # The same key for every provider: in Bitwarden SM (project: kirchDev-ci),
+      # and in the `release` environment of a repo that has moved off it.
       - name: Fetch GPG signing secrets from Bitwarden
+        if: steps.gpg.outputs.key-source == 'bitwarden'
         uses: bitwarden/sm-action@1238aae8fc64b212641190a9227c8a734ab1a793 # v3.0.1
         with:
           access_token: ${{ secrets.BWS_ACCESS_TOKEN }}
@@ -86,8 +132,8 @@ jobs:
         id: import_gpg
         uses: crazy-max/ghaction-import-gpg@a5df6135843fedd691afbe38f541d68ee155b7fb # v7.1.0
         with:
-          gpg_private_key: ${{ env.GPG_PRIVATE_KEY }}
-          passphrase: ${{ env.GPG_PASSPHRASE }}
+          gpg_private_key: ${{ steps.gpg.outputs.key-source == 'secret' && secrets.GPG_PRIVATE_KEY || env.GPG_PRIVATE_KEY }}
+          passphrase: ${{ steps.gpg.outputs.key-source == 'secret' && secrets.GPG_PASSPHRASE || env.GPG_PASSPHRASE }}
 
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
