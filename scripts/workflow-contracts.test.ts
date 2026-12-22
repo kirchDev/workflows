@@ -3426,3 +3426,58 @@ test('the checksum file is uploaded last, and a release that has it is never rep
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('a job that reads the App or GPG key runs in the environment a caller names, and in none by default', () => {
+  for (const [file, job] of [
+    ['_release-please.yml', 'release-please'],
+    ['_open-regenerated-pr.yml', 'regenerate'],
+    ['_skills-update.yml', 'update'],
+    ['_publish-goreleaser.yml', 'goreleaser']
+  ]) {
+    const body = parse(readFileSync(`.github/workflows/${file}`, 'utf8'));
+    const { inputs, secrets } = body.on.workflow_call;
+    assert.equal(inputs.environment.required, false, file);
+    assert.equal(inputs.environment.default, '', file);
+    // An empty name creates no environment, checked on GitHub; a literal would.
+    assert.deepEqual(
+      body.jobs[job].environment,
+      { name: '${{ inputs.environment }}', deployment: false },
+      file
+    );
+    // A required secret would refuse the caller that leaves it to the environment.
+    for (const [name, secret] of Object.entries<{ required: boolean }>(secrets))
+      assert.equal(secret.required, false, `${file}: ${name}`);
+  }
+});
+
+test('a passed GPG key wins over Bitwarden, and an incomplete pair stops the build', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow-gpg-'));
+  const resolve = (key: boolean, passphrase: boolean, bws: boolean) => {
+    const output = join(root, 'output');
+    writeFileSync(output, '');
+    const run = spawnSync(
+      'bash',
+      ['-c', script('Resolve the GPG key source', '_publish-goreleaser.yml')],
+      {
+        encoding: 'utf8',
+        env: {
+          PATH: process.env.PATH,
+          GITHUB_OUTPUT: output,
+          HAS_KEY: String(key),
+          HAS_PASSPHRASE: String(passphrase),
+          HAS_BWS: String(bws)
+        }
+      }
+    );
+    return run.status === 0 ? readFileSync(output, 'utf8').trim() : run.stdout;
+  };
+  try {
+    assert.equal(resolve(true, true, true), 'key-source=secret');
+    assert.equal(resolve(true, true, false), 'key-source=secret');
+    assert.equal(resolve(false, false, true), 'key-source=bitwarden');
+    assert.match(resolve(true, false, true), /::error::.*GPG_PASSPHRASE/);
+    assert.match(resolve(false, false, false), /::error::Neither/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

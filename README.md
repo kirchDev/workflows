@@ -271,6 +271,15 @@ The binaries are static musl builds, so they run in any container and on any run
 >       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
 > ```
 
+**Keep the key in an environment.** `_release-please.yml`, `_open-regenerated-pr.yml`, `_skills-update.yml` and `_publish-goreleaser.yml` take an optional `environment`. The job then runs in that environment of the calling repo and reads `RELEASE_APP_PRIVATE_KEY`, or `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE`, from it. The caller passes no secret, because GitHub does not let one pass an environment's secrets on ([ADR-0013](docs/99.adr/0013-read-keys-from-an-environment-the-caller-names.md)):
+
+```yaml
+    with:
+      environment: release # limited to `main` in the calling repo
+```
+
+Create the environment first and limit it to the branches that need it: GitHub creates a missing one on the first run, open to every branch. Without `environment` nothing changes.
+
 **Release-owned files stay off `dev`.** A `dev`-side edit to the version or the top of the changelog can conflict in a later promotion PR. `_release-owned-files.yml` fails a pull request into `dev` that modifies or deletes release-owned content. Adding a missing file passes so a repo can onboard its release tool on `dev`.
 
 - **bumpthis** uses the base branch's `bumpthis.toml`, `bumpthis.yaml` or `bumpthis.json`. It protects configured changelogs, version files and marker files, with `CHANGELOG.md` as the default at each component root. A repo without named components uses its root. If the check cannot resolve a version selector, it protects the whole file. Multiple native configs or an unreadable config fail the check.
@@ -303,7 +312,7 @@ Which body a repo composes on:
 | :--- | ---: | :--- | :--- |
 | nothing | 10 | — | — |
 | npm | 4 | `_publish-npm.yml` | `tag-name`, `NPM_TOKEN` |
-| Terraform registry | 3 | `_publish-goreleaser.yml` | `tag-name`, `BWS_ACCESS_TOKEN` |
+| Terraform registry | 5 | `_publish-goreleaser.yml` | `tag-name`, and `environment` or `BWS_ACCESS_TOKEN` |
 | Rust CLI binaries on the GitHub release | 1 | `_publish-rust-binaries.yml` | `tag-name` |
 | Laravel Forge | 2 | `_deploy-forge.yml` | `forge_*`, mapped from `<PREFIX>_FORGE_*` |
 | Cloudflare Workers | 1 | `_deploy-wrangler.yml` | `BWS_ACCESS_TOKEN` |
