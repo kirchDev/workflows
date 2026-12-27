@@ -143,7 +143,7 @@ Check that npm callers have the prerelease-version fix, particularly `forgemap` 
 
 ## Skills and house style
 
-- `.tituskirch-skills.json` configures the [TitusKirch skills](https://github.com/TitusKirch/skills); reconcile it with `update-tituskirch-skills`. The skills install via `pnpm dlx skills add TitusKirch/skills`, not vendored.
+- The [TitusKirch skills](https://github.com/TitusKirch/skills) use their defaults. Use `update-tituskirch-skills` to add repository preferences if needed. Install the skills with `pnpm dlx skills add TitusKirch/skills`.
 - READMEs follow `/write-readme`: centered hero, prescribed section emojis, GitHub callouts instead of plain blockquotes, footer `[MIT](LICENSE) © [Titus Kirch](https://github.com/TitusKirch/) / [IT-Dienstleistungen Titus Kirch](https://kirch.dev)`.
 - Spell every reference to this repo `kirchDev/workflows`, so one grep finds them all.
 - Reference implementations: `../forgemap` for the meta layer, `kirchDev/app` for the workflows (three-stage flow, tree-hash markers).
