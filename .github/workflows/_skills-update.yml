@@ -11,9 +11,8 @@ name: Update the Project Agent Skills (reusable)
 # branch, and `_open-regenerated-pr.yml` bases its pull request on the branch it
 # runs on — so a weekly refresh opened its PR into `main`, past `dev`. The repo
 # worked around it by having the scheduled run re-dispatch itself on `dev`.
-# Here the target is DERIVED instead, the same way `_fast-forward-queue.yml`
-# derives it: a repo with a `dev` branch integrates on `dev`, one without on its
-# default branch. A stub is then just a trigger.
+# Target dev when it exists and the default branch otherwise. The stub
+# only supplies the trigger.
 #
 # NOT A NESTED CALL OF `_open-regenerated-pr.yml`, deliberately. A body naming
 # another body has to spell out `kirchDev/workflows/…@<ref>` with a hard-coded

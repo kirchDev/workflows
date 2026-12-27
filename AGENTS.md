@@ -64,7 +64,7 @@ Creating a `stage` branch moves a repo — this one included — to the three-st
 
 **The repo must stay public**: a private repo's reusable workflows are callable only from private repos of the same owner, and the callers span the `kirchDev` org and the personal `TitusKirch` account, public repos included. That is also why `LICENSE` stays MIT and CodeQL is free here.
 
-Every key a body needs is a GitHub secret the caller passes by name ([ADR-0014](docs/99.adr/0014-read-every-key-from-github-secrets.md)). A repo that keeps the key in an environment passes `environment` too ([ADR-0013](docs/99.adr/0013-read-keys-from-an-environment-the-caller-names.md)). The body picks the App client id, a public identifier, from `github.repository_owner`. Only `sirargonNet` and `kirch-ostendorf` call the queue bodies.
+Every key a body needs is a GitHub secret the caller passes by name ([ADR-0014](docs/99.adr/0014-read-every-key-from-github-secrets.md)). A repo that keeps the key in an environment passes `environment` too ([ADR-0013](docs/99.adr/0013-read-keys-from-an-environment-the-caller-names.md)). The body picks the App client id, a public identifier, from `github.repository_owner`.
 
 ## Bodies and callers
 
@@ -80,10 +80,9 @@ Rules at the boundary:
 - **Derive, don't pass** ([ADR-0001](docs/99.adr/0001-derive-a-bodys-configuration-from-the-repo.md)): topology, owner and check list are read from the repo. An input a caller must keep correct is a copy, and copies drift.
 - **Caller-supplied values reach `run:` through `env:`**, never interpolated, and **a concurrency group names its body** — `github.workflow` is the caller's name. Details in [Add a body](docs/1.guides/2.add-a-body.md).
 - **A body never calls another body or the composite action** — `uses:` takes no expression, so the ref would be hard-coded and diverge from the caller's pin ([ADR-0006](docs/99.adr/0006-keep-the-composite-action-out-of-the-bodies.md)). A caller needing "the body plus one thing" writes its own job around `.github/actions/setup-node-pnpm` instead of adding switches to a body.
-- **Job names of bodies without a `Gate`** (queue, release, publish, deploy) are public API: checks report as `<caller-job> / <body-job>`, and a rename breaks required checks estate-wide, silently.
+- **Job names of bodies without a `Gate`** (release, publish, deploy) are public API: checks report as `<caller-job> / <body-job>`, and a rename breaks required checks estate-wide, silently.
 - **Publishing and deploying are one body per target**, composed by the caller and gated on `release-created` ([ADR-0005](docs/99.adr/0005-publish-with-one-body-per-target.md)).
 
-The queue bodies derive the integration branch differently: `_queue-branch.yml` from `github.event.pull_request.base.ref`, `_fast-forward-queue.yml` in a `resolve` job that asks whether `dev` exists.
 
 ## CI
 
@@ -113,7 +112,6 @@ All 25 repos call the bodies. A migration PR carries each trap's fix in the same
 | Repo                                                                    | What breaks                                                                                          | Same PR                                                                     |
 | :---------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------- |
 | every repo                                                              | Check names become `<caller-job> / <body-job>`; the required check becomes `<caller-job> / Gate`     | Set the rule to the `Gate` names and drop `paths-ignore`                    |
-| `fast-forward-queue.yml` callers                                        | New `Resolve the integration branch` check                                                           | Add it if the queue checks are required                                     |
 | `app`                                                                   | `quality-report` becomes two threads; Lighthouse reports one job per shard plus `summary`            | Drop the combined job, update the rule                                      |
 | `app`                                                                   | `deploy.yml` becomes `_deploy-forge.yml`, inputs hyphenated (`environment_url` → `environment-url`)  | Pass `runner` and `php-version: '8.5'`, delete the local `deploy.yml`       |
 | `glimpse`                                                               | `_ci-rust.yml` renames `deny`/`build` and runs `fmt`/`clippy`/`test` in one job per platform         | Accepted; Tauri stays a local `tauri` job on `needs: rust`                  |
@@ -122,7 +120,7 @@ All 25 repos call the bodies. A migration PR carries each trap's fix in the same
 | `discord-presence-bot`                                                  | Gains `validate-secrets` and a deploy                                                                | Add the call with its four `PROD_FORGE_*` secrets                           |
 | `TitusKirch/TitusKirch`                                                 | The README render assertion needs a token the gate does not hand out                                 | Keep it as a job beside the `_ci-check.yml` caller                          |
 
-**Fix, not port:** `coverage-report`, `vite-plugin-iconify-bundle` and `TitusKirch/hike-recap` carry a 189-line queue copy without the App-token steps; `forgemap` and `envprism` lack the prerelease-version fix.
+Check that npm callers have the prerelease-version fix, particularly `forgemap` and `envprism`.
 
 **Protection policy, invisible in any run:**
 
@@ -145,7 +143,7 @@ All 25 repos call the bodies. A migration PR carries each trap's fix in the same
 
 ## Skills and house style
 
-- `.tituskirch-skills.json` configures the [TitusKirch skills](https://github.com/TitusKirch/skills); reconcile it with `tituskirch-skills-config`. The skills install via `pnpm dlx skills add TitusKirch/skills`, not vendored.
+- `.tituskirch-skills.json` configures the [TitusKirch skills](https://github.com/TitusKirch/skills); reconcile it with `update-tituskirch-skills`. The skills install via `pnpm dlx skills add TitusKirch/skills`, not vendored.
 - READMEs follow `/write-readme`: centered hero, prescribed section emojis, GitHub callouts instead of plain blockquotes, footer `[MIT](LICENSE) © [Titus Kirch](https://github.com/TitusKirch/) / [IT-Dienstleistungen Titus Kirch](https://kirch.dev)`.
 - Spell every reference to this repo `kirchDev/workflows`, so one grep finds them all.
 - Reference implementations: `../forgemap` for the meta layer, `kirchDev/app` for the workflows (three-stage flow, tree-hash markers).
@@ -153,6 +151,5 @@ All 25 repos call the bodies. A migration PR carries each trap's fix in the same
 ## Open points
 
 - Whether `skipped` satisfies a required check for a caller's own jobs gated by `_verified.yml` — verify before making the markers estate-wide policy.
-- `group: fast-forward-queue` is unqualified; if it is not caller-scoped, two repos draining at once serialise.
 - `check:inputs` cannot see callers elsewhere, which pin older SHAs.
 - `ci.yml` triggers on `pull_request` only, so `CI / Gate` never reports on `main` and the ruleset picker cannot offer it — the name has to be typed.
