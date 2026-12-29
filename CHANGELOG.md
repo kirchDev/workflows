@@ -1,5 +1,21 @@
 # Changelog
 
+# 0.28.0 (2026-12-29)
+
+## Breaking changes
+
+- read every key from GitHub secrets
+- **ci:** retire legacy queue branch workflows
+
+## Features
+
+- **npm:** publish packed archives with bumpthis trusted publishing
+
+## Bug fixes
+
+- **release-owned-files:** protect the versions bumpthis discovers
+- **release-owned-files:** follow a filter in a version file key
+
 # 0.27.0 (2026-12-22)
 
 ## Features
