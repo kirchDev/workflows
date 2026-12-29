@@ -22,14 +22,12 @@ The canonical workflows used to live in [`scaffold`](https://github.com/TitusKir
 
 | Workflow                 | Repos | Variants | Lines     |
 | :----------------------- | ----: | -------: | :-------- |
-| `fast-forward-queue.yml` |    26 |        8 | 189 – 397 |
 | `ci.yml`                 |    25 |       24 | 42 – 696  |
-| `queue-branch.yml`       |    23 |        6 | 175 / 195 |
 | `release.yml`     |    22 |       18 | 37 – 178  |
 | `dev-pr.yml`             |    20 |        2 | 38        |
 | `codeql.yml`             |    18 |       15 | 47 – 68   |
 
-`dev-pr.yml` is the outlier that proves the point: two variants differing only in the runner label, 760 lines doing one thing. Everything else has already fragmented — `ci.yml` is effectively unique per repo, and `fast-forward-queue.yml` splits into a 10-repo group, a 6-repo group, and six smaller ones carrying a fix the others never got. A fix meant 20 commits, and nothing told you which repos you had missed. A call has none of that. The body is fixed in one place, and every repo picks the fix up on its next bump.
+The two versions of `dev-pr.yml` differed only in their runner labels. With one shared body, a fix reaches each caller on its next version bump.
 
 ## 🚀 Setup
 
@@ -56,16 +54,14 @@ Then delete the body that used to live in that file. Nothing else moves. List `s
 
 A **body** is prefixed with `_` and runs only via `workflow_call`. Anything without the prefix is an ordinary workflow — including this repo's own stubs.
 
-27 bodies in six groups: **branch flow** (`_promotion-pr.yml`, `_queue-branch.yml`, `_fast-forward-queue.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`, `_publish-rust-binaries.yml`), **deploying** (`_deploy-forge.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
+25 bodies in six groups: **branch flow** (`_promotion-pr.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`, `_publish-rust-binaries.yml`), **deploying** (`_deploy-forge.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
 
 <details>
-<summary>All 27 bodies, and why <code>ci.yml</code> is not one of them</summary>
+<summary>All 25 bodies, and why <code>ci.yml</code> is not one of them</summary>
 
 | Body                      | What it does                                            | Status      |
 | :------------------------ | :------------------------------------------------------ | :---------- |
 | `_promotion-pr.yml`       | Opens and updates the rolling draft promotion PR        | ✅ reusable |
-| `_queue-branch.yml`       | Cuts the queue branch on the first worker PR            | ✅ reusable |
-| `_fast-forward-queue.yml` | Lands the queue onto the integration branch             | ✅ reusable |
 | `_codeql.yml`             | CodeQL analysis                                         | ✅ reusable |
 | `_release-please.yml`     | Release PRs and tags                                    | ✅ reusable |
 | `_release-owned-files.yml` | Refuses `dev` edits to files owned by bumpthis or release-please | ✅ reusable |
@@ -124,56 +120,19 @@ The estate runs two branch flows, and `_promotion-pr.yml` detects which one it i
 
 If the topology changes while a promotion PR is open, the workflow warns on the run rather than retargeting a PR someone may already be reviewing. Retarget or close it by hand.
 
-## 🔒 Queue landing
+## Migrating off AI queue branches
 
-Two bodies carry the AI drain's queue: `_queue-branch.yml` cuts the branch the worker PRs are grouped behind, `_fast-forward-queue.yml` opens its PR and lands it by fast-forward once a human has approved it.
+Remove the `queue-branch.yml` and `fast-forward-queue.yml` callers before updating the workflow pin. Retarget open worker PRs to `dev` if it exists, otherwise to `main`. Wait for the required checks on each PR before merging. Retire the Queue App key once no callers use it.
 
-Both derive what the old copies configured by hand:
-
-| Value | Old copies | Body |
-| :--- | :--- | :--- |
-| Integration branch | `env: INTEGRATION_BRANCH`, kept in step with the trigger by hand | read off the PR's base, or resolved from whether `dev` exists |
-| Queue branch prefix | `env:` in every copy, identical in all 47 | fixed in the body — estate policy, never per-repo |
-| Expected checks | whatever happened to be visible | the required status checks on the integration branch |
-
-**Green means every expected check, passed in the queue PR's own run.** `pick` reads the required checks of the integration branch from its rulesets and branch protection and waits until each has passed in a `pull_request` run; a skipped one, or one green only in a `push` run, does not count, and red anywhere stops the landing. A repo whose integration branch requires no check cannot land a queue PR — the job fails and says so, because a check that has not registered yet cannot be told from one that does not exist. Both bodies read every page of open PRs, count only this repository's branches, and stop with an error when two queue PRs are open; a dispatch naming one of them lands it.
-
-**The dispatch stays in the calling repo, and that is structural.** A reusable workflow cannot be dispatched — `workflow_call` is its only trigger — so the `workflow_dispatch` that lands a queue branch has to live in the stub. ADR-0008's human gate therefore provably remains in the repo it protects, while the 375 lines of picking, approval-checking and patching move here.
-
-<details>
-<summary>The fast-forward stub, and the check it adds</summary>
-
-```yaml
-# .github/workflows/fast-forward-queue.yml — the stub's job block
-jobs:
-  fast-forward-queue:
-    name: Fast-forward Queue
-    permissions:
-      contents: read
-      pull-requests: read
-      checks: read
-      statuses: read
-    uses: kirchDev/workflows/.github/workflows/_fast-forward-queue.yml@9f3c1a2 # v0.1.0
-    with:
-      pr: ${{ inputs.pr }}
-    secrets:
-      QUEUE_APP_PRIVATE_KEY: ${{ secrets.QUEUE_APP_PRIVATE_KEY }}
-```
-
-> [!IMPORTANT]
-> `_fast-forward-queue.yml` gained a `Resolve the integration branch` job that the old copies did not have — it is where the `env:` literal went. It reports as a new check, and the three jobs that follow it now depend on it.
-
-</details>
-
-Only `sirargonNet` and `kirch-ostendorf` land through a queue. Both run under the Kirch & Ostendorf Queue App — separate from their Release App, because the queue identity is the merge-gate bypass — and pass its PEM as `QUEUE_APP_PRIVATE_KEY`. The bodies fail with an error if the key is missing or empty, or if another owner calls them ([ADR-0014](docs/99.adr/0014-read-every-key-from-github-secrets.md)).
+GitHub's [native merge groups](docs/1.guides/3.use-native-github-merge-groups.md) keep their existing CI triggers.
 
 ## 🔐 Reference policy & secrets
 
 **Callers pin a commit SHA**, with the version as a trailing comment — the same way this repo pins `actions/checkout` and `actions/create-github-app-token`. Moving tags are published and work: every release moves `v<major>` onto itself, so `@v0` follows the newest `v0.x.y` exactly as `actions/checkout@v7` does. The stubs use a SHA anyway, and Dependabot raises the bumps — the alias exists for callers who want the other trade.
 
-That review gate is the point. `queue-branch.yml` and `fast-forward-queue.yml` take a PEM and mint a GitHub App token whose entire purpose is bypassing merge gates on integration branches. On a moving ref, write access to this repo would be unreviewed write access to every repo in the estate.
+A release workflow can mint a GitHub App token with write access to the caller. Pinning the workflow lets each caller review changes before granting that access.
 
-**Secrets are named, never inherited.** A stub passes exactly what its body needs, one key at a time — as the queue and release stubs on this page do. `secrets: inherit` would hand a body everything the calling repo holds — including secrets added long after anyone read the stub.
+**Secrets are named, never inherited.** A stub passes exactly what its body needs, one key at a time — as the release stub on this page does. `secrets: inherit` would hand a body everything the calling repo holds — including secrets added long after anyone read the stub.
 
 **Every key is a GitHub secret of the calling repo**, best kept in an environment ([ADR-0014](docs/99.adr/0014-read-every-key-from-github-secrets.md)). The App client ids in the bodies are public identifiers, not credentials.
 
@@ -212,14 +171,17 @@ jobs:
   publish:
     needs: release-please
     if: needs.release-please.outputs.release-created == 'true'
+    permissions:
+      contents: read
+      id-token: write
     uses: kirchDev/workflows/.github/workflows/_publish-npm.yml@9f3c1a2 # v0.1.0
     with:
       tag-name: ${{ needs.release-please.outputs.tag-name }}
-    secrets:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 ```
 
 `_publish-npm.yml` publishes in the caller's `npm` environment, which kirchDev/infrastructure restricts to `main`. The package's trusted publisher on npmjs.com names that environment along with the caller's workflow file, so a copy of the workflow on another branch cannot publish.
+
+The workflow builds the package, sets the prerelease version when requested and runs `pnpm pack`. bumpthis publishes that archive with provenance through npm Trusted Publishing. Callers without a trusted publisher can pass `NPM_TOKEN` explicitly to select `npm publish` for the same archive. An OIDC failure stops the job.
 
 **A Rust CLI ships prebuilt binaries** through `_publish-rust-binaries.yml`, which builds the tag and attaches the assets to the release release-please just created. It needs no secret; the job uploads with the caller's `GITHUB_TOKEN`, so the calling job grants `contents: write`:
 
@@ -297,7 +259,7 @@ Which body a repo composes on:
 | Target | Repos | Body | Passes |
 | :--- | ---: | :--- | :--- |
 | nothing | 10 | — | — |
-| npm | 4 | `_publish-npm.yml` | `tag-name`, `NPM_TOKEN` |
+| npm | 4 | `_publish-npm.yml` | `tag-name`, optional `NPM_TOKEN` |
 | Terraform registry | 5 | `_publish-goreleaser.yml` | `tag-name`, `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` |
 | Rust CLI binaries on the GitHub release | 1 | `_publish-rust-binaries.yml` | `tag-name` |
 | Laravel Forge | 2 | `_deploy-forge.yml` | `forge_*`, mapped from `<PREFIX>_FORGE_*` |
