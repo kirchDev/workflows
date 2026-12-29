@@ -171,14 +171,17 @@ jobs:
   publish:
     needs: release-please
     if: needs.release-please.outputs.release-created == 'true'
+    permissions:
+      contents: read
+      id-token: write
     uses: kirchDev/workflows/.github/workflows/_publish-npm.yml@9f3c1a2 # v0.1.0
     with:
       tag-name: ${{ needs.release-please.outputs.tag-name }}
-    secrets:
-      NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
 ```
 
 `_publish-npm.yml` publishes in the caller's `npm` environment, which kirchDev/infrastructure restricts to `main`. The package's trusted publisher on npmjs.com names that environment along with the caller's workflow file, so a copy of the workflow on another branch cannot publish.
+
+The workflow builds the package, sets the prerelease version when requested and runs `pnpm pack`. bumpthis publishes that archive with provenance through npm Trusted Publishing. Callers without a trusted publisher can pass `NPM_TOKEN` explicitly to select `npm publish` for the same archive. An OIDC failure stops the job.
 
 **A Rust CLI ships prebuilt binaries** through `_publish-rust-binaries.yml`, which builds the tag and attaches the assets to the release release-please just created. It needs no secret; the job uploads with the caller's `GITHUB_TOKEN`, so the calling job grants `contents: write`:
 
@@ -256,7 +259,7 @@ Which body a repo composes on:
 | Target | Repos | Body | Passes |
 | :--- | ---: | :--- | :--- |
 | nothing | 10 | — | — |
-| npm | 4 | `_publish-npm.yml` | `tag-name`, `NPM_TOKEN` |
+| npm | 4 | `_publish-npm.yml` | `tag-name`, optional `NPM_TOKEN` |
 | Terraform registry | 5 | `_publish-goreleaser.yml` | `tag-name`, `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` |
 | Rust CLI binaries on the GitHub release | 1 | `_publish-rust-binaries.yml` | `tag-name` |
 | Laravel Forge | 2 | `_deploy-forge.yml` | `forge_*`, mapped from `<PREFIX>_FORGE_*` |

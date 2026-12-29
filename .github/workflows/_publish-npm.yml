@@ -3,7 +3,7 @@
 name: Publish npm (reusable)
 
 # Reusable body for the four repos that ship an npm package. The caller runs it
-# after `_release-please.yml`, gated on that body's `release-created` output for
+# after the release job, gated on that job's `release-created` output for
 # the stable publish; the prerelease job gates itself on the branch.
 #
 # The four copies this replaces had identical step structure — checkout, pnpm,
@@ -23,7 +23,7 @@ on:
         type: string
         default: ubuntu-latest
       tag-name:
-        description: Tag to publish from, from release-please's `tag-name` output. Required for the stable publish.
+        description: Release tag to check out for a stable publish.
         required: false
         type: string
         default: ''
@@ -171,18 +171,27 @@ jobs:
           npm version --no-git-tag-version --allow-same-version "$NEW_VERSION"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      # NODE_AUTH_TOKEN is set only when a caller actually passed one; with
-      # Trusted Publishing it stays empty and npm falls back to the OIDC
-      # exchange. Exporting an empty NODE_AUTH_TOKEN would break that exchange,
-      # so the variable is absent rather than blank.
+      - name: Pack
+        run: pnpm pack --out "$RUNNER_TEMP/package.tgz"
+
+      - name: Install bumpthis
+        uses: kirchDev/bumpthis@b806109ffb50784e5f1289496152751d6006de77 # bumpthis-v0.13.0
+        with:
+          version: bumpthis-v0.13.0
+          command: --version
+
       - name: Publish
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
           PUBLISH_TAG: ${{ inputs.prerelease && steps.version.outputs.tag || 'latest' }}
         run: |
-          if [ -z "${NODE_AUTH_TOKEN:-}" ]; then
+          set -euo pipefail
+          archive="$RUNNER_TEMP/package.tgz"
+          # Outside callers can opt into token authentication explicitly.
+          # Never retry a failed Trusted Publishing attempt with a token.
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            npm publish "$archive" --access public --provenance --tag "$PUBLISH_TAG"
+          else
             unset NODE_AUTH_TOKEN
+            bumpthis publish npm "$archive" --tag "$PUBLISH_TAG" --provenance --write
           fi
-
-          pnpm publish --access public --provenance --no-git-checks \
-            --tag "$PUBLISH_TAG"

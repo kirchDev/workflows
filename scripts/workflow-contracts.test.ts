@@ -3209,3 +3209,97 @@ test('no body reads Bitwarden', () => {
       file
     );
 });
+
+test('npm publishes the packed archive once with the selected credentials', () => {
+  const root = mkdtempSync(join(tmpdir(), 'workflow npm-'));
+  try {
+    const file = '_publish-npm.yml';
+    const job = parse(readFileSync(`.github/workflows/${file}`, 'utf8')).jobs
+      .publish;
+    assert.equal(job.environment, 'npm');
+    assert.equal(job.permissions['id-token'], 'write');
+    const steps = job.steps;
+    const pack = steps.findIndex(
+      (step: { name: string }) => step.name === 'Pack'
+    );
+    assert.equal(steps[pack - 1].name, 'Compute prerelease version');
+    const install = steps[pack + 1];
+    assert.match(install.uses, /^kirchDev\/bumpthis@[a-f0-9]{40}$/);
+    assert.match(install.with.version, /^bumpthis-v\d+\.\d+\.\d+$/);
+    assert.equal(install.with.command, '--version');
+    assert.equal(steps[pack + 2].name, 'Publish');
+    assert.deepEqual(steps[pack + 2].env, {
+      NODE_AUTH_TOKEN: '${{ secrets.NPM_TOKEN }}',
+      PUBLISH_TAG:
+        "${{ inputs.prerelease && steps.version.outputs.tag || 'latest' }}"
+    });
+    const run = (body: string, token: string, tag: string) =>
+      spawnSync('bash', ['-c', body], {
+        cwd: root,
+        encoding: 'utf8',
+        env: {
+          PATH: root + ':/usr/bin',
+          RUNNER_TEMP: root,
+          NODE_AUTH_TOKEN: token,
+          PUBLISH_TAG: tag
+        }
+      });
+    writeFileSync(
+      join(root, 'pnpm'),
+      '#!/bin/sh\n[ "$1 $2" = "pack --out" ] && : > "$3"\n',
+      { mode: 0o755 }
+    );
+    const packed = run(steps[pack].run, '', 'latest');
+    assert.equal(packed.status, 0, packed.stderr);
+    for (const tool of ['npm', 'bumpthis']) {
+      writeFileSync(
+        join(root, tool),
+        `#!/bin/sh
+set -eu
+printf '%s\\n' "${tool}" "\${NODE_AUTH_TOKEN-absent}" "$@"
+[ -f "$RUNNER_TEMP/package.tgz" ]
+[ "$PUBLISH_TAG" != fail ]
+`,
+        { mode: 0o755 }
+      );
+    }
+    const publish = script('Publish', file);
+    const archive = join(root, 'package.tgz');
+    for (const tag of ['latest', 'dev-main', 'dev']) {
+      const trusted = run(publish, '', tag);
+      assert.equal(trusted.status, 0, trusted.stderr);
+      assert.deepEqual(trusted.stdout.trim().split('\n'), [
+        'bumpthis',
+        'absent',
+        'publish',
+        'npm',
+        archive,
+        '--tag',
+        tag,
+        '--provenance',
+        '--write'
+      ]);
+    }
+    const legacy = run(publish, 'explicit', 'latest');
+    assert.equal(legacy.status, 0, legacy.stderr);
+    assert.deepEqual(legacy.stdout.trim().split('\n'), [
+      'npm',
+      'explicit',
+      'publish',
+      archive,
+      '--access',
+      'public',
+      '--provenance',
+      '--tag',
+      'latest'
+    ]);
+    const failed = run(publish, '', 'fail');
+    assert.equal(failed.status, 1);
+    assert.equal(
+      failed.stdout.split('\n').filter((line) => line === 'publish').length,
+      1
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
