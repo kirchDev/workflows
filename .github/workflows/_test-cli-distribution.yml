@@ -1,0 +1,161 @@
+name: Test CLI distribution
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: Full commit verified by the build and packaging jobs.
+        type: string
+        required: true
+      binary:
+        description: Installed command and archive prefix.
+        type: string
+        required: true
+      version:
+        description: Unprefixed version printed by the CLI.
+        type: string
+        required: true
+      tag-prefix:
+        description: Prefix before the release version.
+        type: string
+        default: v
+      windows:
+        description: Include the Windows npm package.
+        type: boolean
+        default: true
+      runner:
+        description: Linux x64 runner.
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - x86_64-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
+        exclude:
+          - target: ${{ inputs.windows && 'none' || 'x86_64-pc-windows-msvc' }}
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ${{ inputs.runner }}
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    runs-on: ${{ matrix.runner || 'windows-2025' }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: rust-${{ inputs.binary }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.revision }}-${{ matrix.target }}
+          path: release
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist-${{ inputs.binary }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.revision }}
+          path: packages
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Install test dependencies
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            sudo apt-get update
+            sudo apt-get install -y minisign
+          else
+            brew install minisign
+          fi
+      - name: Probe native packages
+        env:
+          BINARY: ${{ inputs.binary }}
+          VERSION: ${{ inputs.version }}
+          PREFIX: ${{ inputs.tag-prefix }}
+          REVISION: ${{ inputs.revision }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          cat > probe.py <<'PY'
+          import hashlib, http.server, json, os, re, shutil, subprocess, tempfile, threading
+          from functools import partial
+          from pathlib import Path
+
+          binary, version, prefix, revision, target = (os.environ[k] for k in ("BINARY", "VERSION", "PREFIX", "REVISION", "TARGET"))
+          tag = prefix + version
+          if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", binary) or not re.fullmatch(r"[\w.+-]+", tag):
+              raise SystemExit("Invalid binary or tag")
+          packages = Path("packages").resolve()
+          archive = Path("release") / f"{binary}-{target}.tar.gz"
+          report = json.loads(archive.with_suffix("").with_suffix(".json").read_bytes())
+          if report["revision"] != revision or report["target"] != target:
+              raise SystemExit("Unexpected build revision or target")
+          def digest(path):
+              return hashlib.sha256(path.read_bytes()).hexdigest()
+          sums = packages / "SHA256SUMS"
+          entries = [line.split() for line in sums.read_text().splitlines() if line.split()[-1:] == [archive.name]]
+          if entries != [[digest(archive), archive.name]]:
+              raise SystemExit("Archive checksum mismatch")
+          platform = packages / f"{target}.tgz"
+          if not platform.is_file():
+              raise SystemExit("Missing native npm package")
+
+          def check(command, cwd):
+              output = subprocess.check_output([command, "--version"], cwd=cwd, text=True, timeout=30)
+              if output.rstrip("\n") != f"{binary} {version}":
+                  raise SystemExit(f"Unexpected version {output!r}")
+
+          with tempfile.TemporaryDirectory() as folder:
+              root = Path(folder)
+              os.environ.update(HOME=folder, USERPROFILE=folder, npm_config_cache=str(root / "cache"),
+                                npm_config_offline="true", npm_config_userconfig=os.devnull)
+              if os.name != "nt":
+                  public, secret = root / "test.pub", root / "test.key"
+                  subprocess.run(["minisign", "-G", "-W", "-p", public, "-s", secret], check=True)
+                  release = root / "server" / tag
+                  release.mkdir(parents=True)
+                  for source in (archive, sums):
+                      path = release / source.name
+                      shutil.copyfile(source, path)
+                      comment = f"{binary} tag={tag} file={path.name} sha256={digest(path)}"
+                      subprocess.run(["minisign", "-S", "-s", secret, "-m", path, "-x", str(path)+".sig", "-t", comment], check=True)
+                  secret.unlink()
+                  handler = partial(http.server.SimpleHTTPRequestHandler, directory=root / "server")
+                  with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+                      threading.Thread(target=server.serve_forever, daemon=True).start()
+                      script = (packages / "install.sh").read_text()
+                      script = re.sub(r"(?m)^key=.*$", "key='" + public.read_text().splitlines()[-1] + "'", script)
+                      script = re.sub(r"(?m)^base=.*$", f"base=http://127.0.0.1:{server.server_port}", script)
+                      installer = root / "install.sh"
+                      installer.write_text(script.replace("'=https'", "'=http'"))
+                      subprocess.run(["sh", installer, "--dir", root / "bin", "--version", version], cwd=root, check=True, timeout=90)
+                      check(root / "bin" / binary, root)
+                      server.shutdown()
+              project = root / "project"
+              project.mkdir()
+              (project / "package.json").write_text('{"name":"probe-project","private":true}')
+              npm = shutil.which("npm.cmd" if os.name == "nt" else "npm")
+              subprocess.run([npm, "install", "--offline", "--ignore-scripts", "--no-audit", "--no-fund",
+                              packages / "launcher.tgz", platform], cwd=project, check=True, timeout=90)
+              check(project / "node_modules/.bin" / (binary + (".cmd" if os.name == "nt" else "")), project)
+          PY
+          case "$RUNNER_OS" in
+            Linux)
+              sudo unshare --net bash -c 'ip link set lo up; exec runuser -u "$1" -- env PATH="$2" BINARY="$3" VERSION="$4" PREFIX="$5" REVISION="$6" TARGET="$7" python3 probe.py' _ "$USER" "$PATH" "$BINARY" "$VERSION" "$PREFIX" "$REVISION" "$TARGET"
+              ;;
+            macOS)
+              sandbox-exec -p '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))' python3 probe.py
+              ;;
+            Windows) python probe.py ;;
+            *) exit 1 ;;
+          esac

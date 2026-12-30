@@ -38,7 +38,7 @@
     "taze": "taze",
     "taze:w": "taze -w",
     "prepare": "husky",
-    "check:workflows": "node --test scripts/workflow-contracts.test.ts"
+    "check:workflows": "node --test scripts/*.test.ts"
   },
   "dependencies": {
     "smol-toml": "1.9.1",
