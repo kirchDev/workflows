@@ -1,0 +1,151 @@
+name: Build Rust CLI
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        description: Full source commit SHA.
+        required: true
+        type: string
+      binary:
+        description: Cargo binary name and product printed by --version.
+        required: true
+        type: string
+      tag:
+        description: Version tag such as v1.2.3 or tool/v1.2.3.
+        required: true
+        type: string
+      package:
+        description: Cargo package for a workspace member.
+        type: string
+      directory:
+        description: Directory containing the Cargo manifest.
+        type: string
+        default: .
+      windows:
+        description: Include the Windows x64 executable.
+        type: boolean
+        default: true
+      runner:
+        description: Linux x64 build runner.
+        type: string
+        default: ubuntu-latest
+    outputs:
+      revision:
+        description: Checked out commit of the successful builds.
+        value: ${{ jobs.build.outputs.revision }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-linux-musl
+          - aarch64-unknown-linux-musl
+          - x86_64-apple-darwin
+          - aarch64-apple-darwin
+          - x86_64-pc-windows-msvc
+        exclude:
+          - target: ${{ inputs.windows && 'none' || 'x86_64-pc-windows-msvc' }}
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ${{ inputs.runner }}
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    runs-on: ${{ matrix.runner || 'windows-2025' }}
+    outputs:
+      revision: ${{ steps.source.outputs.revision }}
+    env:
+      TARGET: ${{ matrix.target }}
+      BINARY: ${{ inputs.binary }}
+      REVISION: ${{ inputs.revision }}
+      TAG: ${{ inputs.tag }}
+      BUILD_RUNNER: ${{ matrix.runner || 'windows-2025' }}
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - name: Verify source
+        id: source
+        shell: bash
+        run: |
+          [[ "$BINARY" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build locked release
+        working-directory: ${{ inputs.directory }}
+        shell: bash
+        env:
+          PACKAGE: ${{ inputs.package }}
+        run: |
+          rustup target add "$TARGET"
+          args=()
+          if [[ -n "$PACKAGE" ]]; then args+=(--package "$PACKAGE"); fi
+          cargo build --locked --release --target "$TARGET" --bin "$BINARY" "${args[@]}" --target-dir "$RUNNER_TEMP/build"
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - name: Verify and measure archive
+        shell: python {0}
+        run: |
+          import json, os, re, subprocess, tarfile, tempfile, time
+          from pathlib import Path
+
+          target, binary, tag = (os.environ[key] for key in ("TARGET", "BINARY", "TAG"))
+          version = re.fullmatch(r"(?:.*[/_-])?v(\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?)", tag)
+          if not version:
+              raise SystemExit("Expected a version tag ending in vX.Y.Z")
+          expected = f"{binary} {version[1]}"
+          name = binary + (".exe" if target.endswith("-msvc") else "")
+          temp = Path(os.environ["RUNNER_TEMP"])
+          source = temp / "build" / target / "release" / name
+          if target.endswith("-musl"):
+              elf = subprocess.check_output(["readelf", "-l", "-d", source], text=True)
+              # A static PIE can have a dynamic section, but no loader or shared libraries.
+              if "INTERP" in elf or "(NEEDED)" in elf:
+                  raise SystemExit("Expected static musl linkage")
+          if target.endswith("-msvc") and re.search(rb"vcruntime[0-9_]*\.dll", source.read_bytes(), re.I):
+              raise SystemExit("Expected static Windows CRT")
+
+          stem = temp / f"{binary}-{target}"
+          archive = stem.with_suffix(".tar.gz")
+          with tarfile.open(archive, "w:gz", format=tarfile.USTAR_FORMAT) as tar:
+              tar.add(source, arcname=name)
+          with tempfile.TemporaryDirectory() as work, tarfile.open(archive) as tar:
+              if tar.getnames() != [name] or not tar.getmember(name).isfile():
+                  raise SystemExit("Expected one regular file at the archive root")
+              tar.extractall(work, filter="data")
+              exe = Path(work) / name
+              env = None if os.name == "nt" else {"HOME": work, "PATH": "/usr/bin:/bin"}
+              samples = []
+              for _ in range(5):
+                  start = time.perf_counter_ns()
+                  actual = subprocess.check_output([exe, "--version"], env=env, cwd=work, text=True, timeout=30)
+                  samples.append(time.perf_counter_ns() - start)
+                  if actual.rstrip("\n") != expected:
+                      raise SystemExit(f"Expected {expected!r}, got {actual!r}")
+              report = dict(revision=os.environ["REVISION"], target=target, runner=os.environ["BUILD_RUNNER"],
+                            command=[name, "--version"], executable_bytes=exe.stat().st_size,
+                            method="five consecutive wall-clock process runs including first startup", startup_ns=samples)
+              print(json.dumps(report))
+              stem.with_suffix(".json").write_text(json.dumps(report) + "\n", encoding="utf-8")
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-${{ inputs.binary }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.revision }}-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/${{ inputs.binary }}-${{ matrix.target }}.tar.gz
+            ${{ runner.temp }}/${{ inputs.binary }}-${{ matrix.target }}.json
+          if-no-files-found: error

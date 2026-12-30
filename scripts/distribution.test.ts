@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { parse } from 'yaml';
+
+const workflow = (name: string) =>
+  parse(readFileSync(`.github/workflows/${name}.yml`, 'utf8'));
+const install = workflow('_test-cli-distribution').jobs.install;
+const probe = install.steps
+  .at(-1)
+  .run.split('\nPY\n')[0]
+  .split('\n')
+  .slice(1)
+  .join('\n');
+
+test('distribution runs only after a complete build and matching package set', () => {
+  const caller = workflow('rust-cli-smoke').jobs;
+  assert.equal(caller.package.needs, 'build');
+  assert.deepEqual(caller.distribution.needs, ['build', 'package']);
+  assert.deepEqual(
+    install.strategy.matrix,
+    workflow('_build-rust-cli').jobs.build.strategy.matrix
+  );
+  const root = mkdtempSync(join(tmpdir(), 'distribution-'));
+  try {
+    const target = 'x86_64-unknown-linux-musl';
+    const revision = 'a'.repeat(40);
+    const archive = `probe-${target}.tar.gz`;
+    const run = () =>
+      spawnSync('python3', ['-c', probe], {
+        cwd: root,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          BINARY: 'probe',
+          TARGET: target,
+          VERSION: '1.2.3',
+          PREFIX: 'v',
+          REVISION: revision
+        }
+      });
+    const release = join(root, 'release');
+    mkdirSync(release);
+    const incomplete = spawnSync(
+      'python3',
+      ['fixtures/rust-cli/package.py', release, join(root, 'dist'), revision],
+      { encoding: 'utf8' }
+    );
+    assert.match(incomplete.stderr, /complete probe build matrix/);
+    mkdirSync(join(root, 'packages'));
+    const report = join(release, `probe-${target}.json`);
+    writeFileSync(report, JSON.stringify({ target, revision: 'other' }));
+    assert.match(run().stderr, /Unexpected build revision/);
+    writeFileSync(report, JSON.stringify({ target, revision }));
+    writeFileSync(
+      join(root, 'packages', 'SHA256SUMS'),
+      createHash('sha256').update('expected').digest('hex') +
+        '  ' +
+        archive +
+        '\n'
+    );
+    writeFileSync(join(release, archive), 'swapped');
+    assert.match(run().stderr, /Archive checksum mismatch/);
+    writeFileSync(join(release, archive), 'expected');
+    assert.match(run().stderr, /Missing native npm package/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
