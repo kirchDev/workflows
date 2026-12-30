@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "scripts": {
+    "generate": "node generate.mjs"
+  },
+  "packageManager": "pnpm@12.29.0"
+}
