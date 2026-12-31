@@ -16,6 +16,12 @@ const profiles = new Set([
   'workflows',
   ...Object.keys(stacks)
 ]);
+// GitHub names the workflow that started the run. That file holds the rules,
+// unless a reusable workflow plans the jobs.
+const caller =
+  /^[^/]+\/[^/]+\/(\.github\/workflows\/[^/]+)@/.exec(
+    process.env.GITHUB_WORKFLOW_REF
+  )?.[1] ?? '';
 
 function classify(path, workflows) {
   // Only a workflow library can treat unrelated, standalone bodies as independent.
@@ -38,6 +44,27 @@ function classify(path, workflows) {
   return Object.keys(stacks).find((key) => stacks[key].test(path));
 }
 
+function covers(entry, path) {
+  return entry.endsWith('/') ? path.startsWith(entry) : entry === path;
+}
+
+function assertLiteral(paths, label) {
+  if (
+    !Array.isArray(paths) ||
+    paths.some(
+      (path) =>
+        typeof path !== 'string' ||
+        !path ||
+        path.startsWith('/') ||
+        /(?:^|\/)\.{1,2}(?:\/|$)|[?*\\\r\n]/.test(path)
+    )
+  ) {
+    throw new Error(
+      `${label} must be literal repository paths or directory prefixes`
+    );
+  }
+}
+
 function object(input) {
   const value = JSON.parse(input);
   if (!value || typeof value !== 'object' || Array.isArray(value)) {
@@ -49,6 +76,7 @@ function object(input) {
 function readRules() {
   const jobs = object(process.env.INPUT_JOBS);
   const extra = object(process.env.INPUT_INCLUDE ?? '{}');
+  const exclude = object(process.env.INPUT_EXCLUDE || '{}');
   const events = object(process.env.INPUT_EVENTS ?? '{}');
   const supported = new Set([
     'pull_request',
@@ -59,9 +87,11 @@ function readRules() {
   const ids = Object.keys(jobs);
   if (
     !ids.length ||
-    [...Object.keys(extra), ...Object.keys(events)].some(
-      (key) => !Object.hasOwn(jobs, key)
-    )
+    [
+      ...Object.keys(extra),
+      ...Object.keys(exclude),
+      ...Object.keys(events)
+    ].some((key) => !Object.hasOwn(jobs, key))
   ) {
     throw new Error(
       'Declare every job in jobs before adding paths or event rules'
@@ -70,6 +100,7 @@ function readRules() {
   return ids.map((id) => {
     const types = [jobs[id]].flat();
     const paths = Object.hasOwn(extra, id) ? extra[id] : [];
+    const excluded = Object.hasOwn(exclude, id) ? exclude[id] : [];
     if (
       !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) ||
       id === 'plan' ||
@@ -79,18 +110,19 @@ function readRules() {
     ) {
       throw new Error('Invalid job ID or CI profile');
     }
-    if (
-      !Array.isArray(paths) ||
-      paths.some(
-        (path) =>
-          typeof path !== 'string' ||
-          !path ||
-          path.startsWith('/') ||
-          /(?:^|\/)\.{1,2}(?:\/|$)|[?*\\\r\n]/.test(path)
-      )
-    ) {
+    assertLiteral(paths, 'Extra inputs');
+    assertLiteral(excluded, `Excluded inputs of ${id}`);
+    if (excluded.length && types.includes('always')) {
+      throw new Error(`${id} always runs and cannot exclude paths`);
+    }
+    // A change to the rules or to an action must reach every job.
+    const required = ['.github/actions/', caller, ...paths];
+    const conflict = excluded.find((entry) =>
+      required.some((path) => covers(entry, path) || covers(path, entry))
+    );
+    if (conflict) {
       throw new Error(
-        'Extra inputs must be literal repository paths or directory prefixes'
+        `${id} cannot exclude ${JSON.stringify(conflict)}, which overlaps an included path, an action or the running workflow`
       );
     }
     const restricted = Object.hasOwn(events, id);
@@ -104,7 +136,7 @@ function readRules() {
     }
     const eligible =
       !restricted || events[id].includes(process.env.GITHUB_EVENT_NAME);
-    return { id, types, paths, eligible };
+    return { id, types, paths, excluded, eligible };
   });
 }
 
@@ -161,6 +193,24 @@ function changedFiles() {
   return files;
 }
 
+// Planned jobs that the exclusions rule out. Each list has to cover the whole
+// change or none of it. A list that covers only a part marks a mixed change or
+// a move between areas, and those keep every job.
+function unaffected(rules, files, plan) {
+  // Without its name, a list could hide a change to the running workflow.
+  if (!caller) return [];
+  const ids = [];
+  for (const { id, excluded } of rules) {
+    const hits = files.filter((path) =>
+      excluded.some((entry) => covers(entry, path))
+    ).length;
+    if (hits > 0 && hits < files.length) return [];
+    if (hits > 0 && plan[id]) ids.push(id);
+  }
+  // Like the plan, the proposal needs at least one job.
+  return ids.length < Object.values(plan).filter(Boolean).length ? ids : [];
+}
+
 const rules = readRules();
 const active = rules.filter(({ eligible }) => eligible);
 if (!active.length) throw new Error('No CI job is eligible for this event');
@@ -195,7 +245,7 @@ for (const path of files) {
     if (
       types.includes(profile) ||
       (profile !== 'docs' && types.includes('code')) ||
-      paths.some((p) => (p.endsWith('/') ? path.startsWith(p) : p === path))
+      paths.some((entry) => covers(entry, path))
     ) {
       selected.add(id);
       covered = true;
@@ -209,7 +259,16 @@ const proposed =
     : full;
 const jobs = mode === 'select' ? proposed : full;
 console.log(`CI plan (${mode}): ${JSON.stringify(proposed)}`);
+
+// Exclusions only report, in both modes. Applying them would need a mode that
+// each caller opts in to.
+const candidate = { ...proposed };
+if (rules.some(({ excluded }) => excluded.length)) {
+  const ids = unaffected(rules, files, proposed);
+  for (const id of ids) candidate[id] = false;
+  console.log(`CI plan exclude (shadow): ${JSON.stringify(ids)}`);
+}
 appendFileSync(
   process.env.GITHUB_OUTPUT,
-  `jobs=${JSON.stringify(jobs)}\nproposed=${JSON.stringify(proposed)}\n`
+  `jobs=${JSON.stringify(jobs)}\nproposed=${JSON.stringify(candidate)}\n`
 );
