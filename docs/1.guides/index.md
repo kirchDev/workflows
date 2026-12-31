@@ -1,10 +1,10 @@
 ---
 title: 'Guides'
-description: 'The two tasks this repository asks of a person: moving a repo onto a body, and writing a new one.'
+description: 'Adopt shared workflows, plan CI and verify builds and releases.'
 icon: 'lucide:book-open'
 ---
 
-Both tasks change something outside this repository — the first changes another repo's checks, the second changes what every caller runs. Each page ends with a checklist for that reason.
+Start with the caller’s triggers, checks and shipped artifacts. Test changes in the calling repository before raising the pin across other consumers.
 
 ::page-cards
 ::

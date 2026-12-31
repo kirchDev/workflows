@@ -2,7 +2,7 @@
 
 ## What this repo is
 
-The estate's central reusable GitHub Actions workflow **bodies**. Every other repo carries a thin caller stub — `uses: kirchDev/workflows/.github/workflows/_<name>.yml@<sha>` — instead of its own copy. There is no application code; the workflows are the product.
+Shared GitHub Actions workflow bodies and CI actions. Callers compose jobs and own their triggers and delivery policy. Products own workflows and skills that depend on their behaviour ([ADR-0015](docs/99.adr/0015-keep-product-workflows-with-the-product.md)).
 
 A body runs in **every** calling repo. Before changing one, ask what a repo on another branch topology, another runner or another stack does with the change.
 
@@ -70,7 +70,7 @@ Every key a body needs is a GitHub secret the caller passes by name ([ADR-0014](
 
 A **body** is `.github/workflows/_<name>.yml`, triggered only by `on: workflow_call`. A **stub** is `.github/workflows/<name>.yml` in the calling repo: it carries the real trigger and only `uses:` the body.
 
-This repo's stubs carry the same filenames and call by local path (`./.github/workflows/_<name>.yml`), so a broken body fails here first. Self-stubs exist for `_ci-check`, `_ci-gradle` (`gradle-smoke.yml` over `fixtures/gradle`), `_codeql`, `_promotion-pr`, `_release-owned-files` and `_skills-update`. Every other body first runs in a calling repo.
+This repo's stubs carry the same filenames and call by local path (`./.github/workflows/_<name>.yml`), so a broken body fails here first. The PR graph in `ci.yml` checks the repository and exercises Gradle, Duxt, Rust builds and CLI distribution. Separate push smokes cover Gradle and the production site artifact. The other self-stubs call `_codeql`, `_promotion-pr`, `_release-owned-files` and `_skills-update`.
 
 Rules at the boundary:
 
@@ -95,7 +95,10 @@ Rules at the boundary:
 - A body may precede its second caller when a named one is coming ([ADR-0009](docs/99.adr/0009-write-a-body-before-its-second-caller.md)).
 - **Deliberately not bodies:** `gildstone`'s turborepo test bodies, `app`'s `lint` and `test`, `infrastructure`'s `plan`/`apply` (`_ci-tofu.yml` took only `fmt`/`validate`/`tflint`/`trivy`), `sync-projects.yml` (two different files are not two callers) and single-instance workflows such as `app`'s `cv-pdf` and `og-image`. Every other deploy form has a body, so a centralising round cannot drop one silently.
 
-## Required checks are `<caller-job> / Gate`
+## Required CI checks
+
+- New callers use [one planned aggregate](docs/1.guides/7.plan-ci.md). Keep the existing protected names during migration. The aggregate accepts a skipped job only when the plan explicitly permits it.
+- Bodies still report `<caller-job> / Gate` by default. The following rules describe those body gates.
 
 - Every CI body ends in `Gate`: `needs:` every other job, `if: ${{ !cancelled() }}`, fails on `failure` or `cancelled`. Branch protection names only `Gate` checks — never a matrix-named job.
 - **`!cancelled()`, not `always()`**: under `always()` the `Gate` still runs while concurrency cancels the run around it and turns a superseded run into a red required check. This way it is cancelled with its run, the superseding run reports under the same name, and a job cancelled on its own (a timeout) still fails it.

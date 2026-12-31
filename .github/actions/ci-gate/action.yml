@@ -1,0 +1,9 @@
+name: Check CI plan
+description: Require every planned job and reject unexpected skips, failures and cancellations.
+inputs:
+  needs:
+    description: JSON object containing all direct job dependencies, including plan.
+    required: true
+runs:
+  using: node24
+  main: index.mjs
