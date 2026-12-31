@@ -1,5 +1,23 @@
 # Changelog
 
+# 0.31.0 (2026-12-31)
+
+## Features
+
+- verify planned jobs and parallel Rust release targets
+- scope CI jobs by event and verify npm publications
+- report CI jobs that a change cannot affect
+- **ci-rust:** let callers run slow tests in their own job
+- **coverage:** read split reports and let callers own the gate
+
+## Bug fixes
+
+- verify provider assets, queue Forge deployments and require successful CI jobs
+
+## Performance
+
+- balance test groups and accelerate the planned CI graph
+
 # 0.30.0 (2026-12-31)
 
 ## Features
