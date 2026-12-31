@@ -440,11 +440,13 @@ So a repo that needs a body plus one extra step writes its own job instead of fo
 
 ### Monorepo checks and caches
 
-`_ci-check.yml`, `_ci-rust.yml` and `_ci-gradle.yml` accept `gate: false` when
-composed beneath a caller-owned gate that depends on every reusable call and
-rejects failures and cancellations. The default is `true`, preserving the stable
-`<caller-job> / Gate` check for existing branch protection. Only opt out after
-confirming branch protection requires the caller's aggregate check.
+`_ci-check.yml`, `_ci-rust.yml`, `_ci-gradle.yml` and `_coverage.yml` accept
+`gate: false` when composed beneath a caller-owned gate that depends on every
+reusable call and rejects failures and cancellations. The default is `true`,
+preserving the stable `<caller-job> / Gate` check for existing branch protection.
+Only opt out after confirming branch protection requires the caller's aggregate
+check. GitHub counts a skipped check as passed, so a rule that still names the
+body's gate would no longer block anything.
 
 `_ci-check.yml` accepts `test-shards`, a JSON array of labels such as `'[1,2,3]'`.
 Opt in when the resolved `test` task reads `CI_TEST_SHARD` as a one-based
@@ -457,6 +459,39 @@ cache requires a single runner so it can save the complete source set.
 repository check compares migration filenames or other inputs against a base
 commit. Checkout fetches the history before removing its credentials; install
 commands do not need an authenticated `git fetch` afterwards.
+
+`_coverage.yml` reads one `artifact`. For a suite split over several jobs, pass
+`artifact-pattern` instead and upload one artifact per part and attempt:
+
+```yaml
+jobs:
+  coverage:
+    strategy:
+      matrix:
+        part: [unit, slow]
+    outputs: # each part sets only its own, so a rerun of one keeps the other's
+      unit: ${{ matrix.part == 'unit' && github.run_attempt || '' }}
+      slow: ${{ matrix.part == 'slow' && github.run_attempt || '' }}
+    # … run the part and upload its lcov.info as
+    # coverage-${{ matrix.part }}-${{ github.run_attempt }}
+
+  coverage-report:
+    needs: coverage
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    uses: kirchDev/workflows/.github/workflows/_coverage.yml@<sha> # v0.x.y
+    with:
+      artifact-pattern: coverage-{unit-${{ needs.coverage.outputs.unit }},slow-${{ needs.coverage.outputs.slow }}}
+      reports: |
+        coverage-unit-${{ needs.coverage.outputs.unit }}/lcov.info
+        coverage-slow-${{ needs.coverage.outputs.slow }}/lcov.info
+```
+
+- **Each path starts with the name of its artifact.** The pattern has to match at least two artifacts, otherwise the job fails. A suite with one artifact keeps using `artifact`.
+- **A missing or empty report fails the job.** With a pattern the job skips the checkout and reads only from a new temporary directory, so neither a committed nor an old report can take its place. The workspace stays as it is.
+- **A line counts as covered when any part ran it.** No part can judge a floor for the whole suite. Keep that check in a job of your own that sees them all.
 
 `_detect-changes.yml` uses the pull request API without checking out the repository.
 Branch pushes compare against the commit before the push, with history fetched

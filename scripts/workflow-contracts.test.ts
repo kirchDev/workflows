@@ -736,8 +736,8 @@ test('CI debug overrides reject injected environment lines and configure both Ca
 });
 
 test('optional aggregate gates remain on by default and reject failed or cancelled dependencies', () => {
-  for (const name of ['check', 'rust', 'gradle']) {
-    const source = readFileSync(`.github/workflows/_ci-${name}.yml`, 'utf8');
+  for (const name of ['_ci-check', '_ci-rust', '_ci-gradle', '_coverage']) {
+    const source = readFileSync(`.github/workflows/${name}.yml`, 'utf8');
     assert.match(
       source,
       /      gate:\n[\s\S]*?        type: boolean\n        default: true/u
@@ -755,14 +755,14 @@ test('optional aggregate gates remain on by default and reject failed or cancell
         env: {
           ...process.env,
           RESULT: result,
-          RESULTS: name === 'rust' ? `success ${result}` : result,
+          RESULTS: name === '_ci-rust' ? `success ${result}` : result,
           TEST_SHARDS: ''
         },
         encoding: 'utf8'
       });
       assert.equal(
         run.status,
-        result === 'success' || (name === 'rust' && result === 'skipped')
+        result === 'success' || (name === '_ci-rust' && result === 'skipped')
           ? 0
           : 1,
         run.stderr
