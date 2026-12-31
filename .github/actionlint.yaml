@@ -10,3 +10,7 @@ paths:
     ignore: *queue
   .github/workflows/_publish-npm.yml:
     ignore: *queue
+  .github/workflows/_publish-goreleaser.yml:
+    ignore: *queue
+  .github/workflows/_deploy-forge.yml:
+    ignore: *queue

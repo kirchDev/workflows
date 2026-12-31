@@ -22,7 +22,9 @@ test('every release queue keeps waiting runs and never cancels active publicatio
     '_release-please',
     '_publish-rust-binaries',
     '_publish-crates',
-    '_publish-npm'
+    '_publish-npm',
+    '_publish-goreleaser',
+    '_deploy-forge'
   ]) {
     assert.ok(Object.hasOwn(paths, '.github/workflows/' + name + '.yml'));
   }
