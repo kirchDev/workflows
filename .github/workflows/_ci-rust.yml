@@ -103,6 +103,17 @@ on:
           less compilation and cache data than full debug information.
         type: string
         default: ''
+      test-split:
+        description: >-
+          Part of a test name as cargo prints it, such as import::tests. Splits
+          every platform into two jobs: `split` runs the tests whose name
+          contains it, `rest` runs fmt, Clippy and all other tests. Empty keeps
+          one job. Only letters, digits, `_` and `:`. A `harness = false` target
+          must support a name filter and `--skip`, or tests can go missing while
+          both jobs pass.
+        required: false
+        type: string
+        default: ''
       cargo-deny:
         description: >-
           Run the supply-chain gate. Left as an input rather than derived from a
@@ -146,7 +157,7 @@ jobs:
           command: check
 
   build:
-    name: Rust (${{ matrix.os }})
+    name: Rust (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
@@ -158,6 +169,8 @@ jobs:
       fail-fast: false
       matrix:
         os: ${{ fromJSON(inputs.platforms || format('[{0}]', toJSON(inputs.runner))) }}
+        # Legs of one matrix: `needs.build.result` succeeds only if both pass.
+        part: ${{ fromJSON(inputs.test-split == '' && '[""]' || '["split","rest"]') }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -277,17 +290,21 @@ jobs:
       - name: Cache the Rust build
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          # Only the job that also runs Clippy has everything the cache needs.
+          save-if: ${{ matrix.part != 'split' }}
           workspaces: ${{ inputs.working-directory }}
           # Empty is the action's own default, so a caller that passes nothing
           # keeps the exact key it has today and no existing cache is orphaned.
           shared-key: ${{ inputs.cache-shared-key }}
 
       - name: Format check
+        if: matrix.part != 'split'
         run: cargo fmt --all --check
 
       # `-D warnings` makes clippy a gate rather than advice. Without it the job
       # stays green while the lint output scrolls past unread.
       - name: Clippy
+        if: matrix.part != 'split'
         shell: bash
         env:
           LOCKED: ${{ inputs.locked }}
@@ -307,12 +324,27 @@ jobs:
           LOCKED: ${{ inputs.locked }}
           ALL_FEATURES: ${{ inputs.all-features }}
           FEATURES: ${{ inputs.features }}
+          TEST_SPLIT: ${{ inputs.test-split }}
+          TEST_PART: ${{ matrix.part }}
         run: |
           set -euo pipefail
           args=()
           if [[ "$LOCKED" == true ]]; then args+=(--locked); fi
           if [[ "$ALL_FEATURES" == true ]]; then args+=(--all-features); fi
           if [[ -n "$FEATURES" ]]; then args+=(--features "$FEATURES"); fi
+          # libtest matches names by substring, so a filter and a --skip with
+          # the same text are exact complements: each test runs in one job.
+          if [[ -n "${TEST_SPLIT:-}" ]]; then
+            if [[ ! "$TEST_SPLIT" =~ ^[A-Za-z0-9_:]+$ ]]; then
+              echo '::error::Invalid test-split: use letters, digits, underscores and colons.'
+              exit 1
+            fi
+            case "${TEST_PART:-}" in
+              split) args+=(-- "$TEST_SPLIT") ;;
+              rest) args+=(-- --skip "$TEST_SPLIT") ;;
+              *) echo '::error::Unknown matrix part for test-split.'; exit 1 ;;
+            esac
+          fi
           cargo test "${args[@]}"
 
   # THE ONE CHECK BRANCH PROTECTION NAMES. `Rust (ubuntu-latest)` carries

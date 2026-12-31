@@ -431,7 +431,7 @@ jobs:
 So a repo that needs a body plus one extra step writes its own job instead of forking the body.
 
 > [!NOTE]
-> The bodies here deliberately do **not** use that action. A reusable workflow resolves `./…` against the **caller's** workspace rather than its own repository, so a body would have to name `kirchDev/workflows/…@<ref>` in full — and `uses:` takes no expression, so that ref would be hard-coded. A caller pinning the body to one SHA would then silently run an action from another. Four duplicated setup lines are cheaper than a pin that lies.
+> Pin the action to the same SHA as the bodies you call. A body here may use it too, through [GitHub's `$/` reference](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses). That resolves to this repository at the body's own commit, so the pin you review covers both ([ADR-0016](docs/99.adr/0016-resolve-shared-setup-at-the-workflow-revision.md)). The Node bodies still repeat the setup steps inline.
 
 </details>
 
@@ -440,11 +440,13 @@ So a repo that needs a body plus one extra step writes its own job instead of fo
 
 ### Monorepo checks and caches
 
-`_ci-check.yml`, `_ci-rust.yml` and `_ci-gradle.yml` accept `gate: false` when
-composed beneath a caller-owned gate that depends on every reusable call and
-rejects failures and cancellations. The default is `true`, preserving the stable
-`<caller-job> / Gate` check for existing branch protection. Only opt out after
-confirming branch protection requires the caller's aggregate check.
+`_ci-check.yml`, `_ci-rust.yml`, `_ci-gradle.yml` and `_coverage.yml` accept
+`gate: false` when composed beneath a caller-owned gate that depends on every
+reusable call and rejects failures and cancellations. The default is `true`,
+preserving the stable `<caller-job> / Gate` check for existing branch protection.
+Only opt out after confirming branch protection requires the caller's aggregate
+check. GitHub counts a skipped check as passed, so a rule that still names the
+body's gate would no longer block anything.
 
 `_ci-check.yml` accepts `test-shards`, a JSON array of labels such as `'[1,2,3]'`.
 Opt in when the resolved `test` task reads `CI_TEST_SHARD` as a one-based
@@ -457,6 +459,39 @@ cache requires a single runner so it can save the complete source set.
 repository check compares migration filenames or other inputs against a base
 commit. Checkout fetches the history before removing its credentials; install
 commands do not need an authenticated `git fetch` afterwards.
+
+`_coverage.yml` reads one `artifact`. For a suite split over several jobs, pass
+`artifact-pattern` instead and upload one artifact per part and attempt:
+
+```yaml
+jobs:
+  coverage:
+    strategy:
+      matrix:
+        part: [unit, slow]
+    outputs: # each part sets only its own, so a rerun of one keeps the other's
+      unit: ${{ matrix.part == 'unit' && github.run_attempt || '' }}
+      slow: ${{ matrix.part == 'slow' && github.run_attempt || '' }}
+    # … run the part and upload its lcov.info as
+    # coverage-${{ matrix.part }}-${{ github.run_attempt }}
+
+  coverage-report:
+    needs: coverage
+    permissions:
+      contents: read
+      pull-requests: write
+      checks: write
+    uses: kirchDev/workflows/.github/workflows/_coverage.yml@<sha> # v0.x.y
+    with:
+      artifact-pattern: coverage-{unit-${{ needs.coverage.outputs.unit }},slow-${{ needs.coverage.outputs.slow }}}
+      reports: |
+        coverage-unit-${{ needs.coverage.outputs.unit }}/lcov.info
+        coverage-slow-${{ needs.coverage.outputs.slow }}/lcov.info
+```
+
+- **Each path starts with the name of its artifact.** The pattern has to match at least two artifacts, otherwise the job fails. A suite with one artifact keeps using `artifact`.
+- **A missing or empty report fails the job.** With a pattern the job skips the checkout and reads only from a new temporary directory, so neither a committed nor an old report can take its place. The workspace stays as it is.
+- **A line counts as covered when any part ran it.** No part can judge a floor for the whole suite. Keep that check in a job of your own that sees them all.
 
 `_detect-changes.yml` uses the pull request API without checking out the repository.
 Branch pushes compare against the commit before the push, with history fetched
@@ -481,6 +516,22 @@ unchanged; `all-features: false` selects the crate's default features, while
 and `all-features: true`. Use `cache-shared-key` consistently when a trusted branch
 run should populate the cache consumed by pull requests. A cache written by a PR
 serves that PR's reruns, not other PRs.
+
+Optional `test-split` takes part of a test name as cargo prints it, such as
+`import::tests`, and splits every platform into two jobs. `Rust (<platform>, split)`
+runs the tests whose name contains it. `Rust (<platform>, rest)` runs fmt, Clippy
+and all other tests and writes the cache. `Gate` requires both. Empty keeps the
+single job.
+
+With Rust's built-in test harness, doctests included, every test runs in exactly
+one of the two jobs. A new or renamed test is never lost, and a name that matches
+nothing leaves all tests in `rest`. A target with `harness = false` gets the same
+arguments and has to support both a name filter and `--skip`. If it ignores
+`--skip`, tests can go missing while both jobs stay green.
+
+Each platform needs a second runner that repeats the setup and the build. Before
+keeping the split, compare the time until your gate reports, including the wait
+for that runner.
 
 Optional `profile-debug: line-tables-only` reduces dev/test debug information
 while keeping file/line backtraces. Empty preserves the repository's profiles.

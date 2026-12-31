@@ -79,7 +79,7 @@ Rules at the boundary:
 - **`runs-on` is the `runner` input**, default `ubuntu-latest` — a caller job cannot set `runs-on`, and `app`, `gildstone` and `infrastructure` run every job on Blacksmith. `_ci-laravel.yml` and `_ci-lighthouse.yml` add `heavy-runner`; empty falls back to `runner`.
 - **Derive, don't pass** ([ADR-0001](docs/99.adr/0001-derive-a-bodys-configuration-from-the-repo.md)): topology, owner and check list are read from the repo. An input a caller must keep correct is a copy, and copies drift.
 - **Caller-supplied values reach `run:` through `env:`**, never interpolated, and **a concurrency group names its body** — `github.workflow` is the caller's name. Details in [Add a body](docs/1.guides/2.add-a-body.md).
-- A body never calls another body. Production bodies keep setup inline under [ADR-0006](docs/99.adr/0006-keep-the-composite-action-out-of-the-bodies.md). Only `_test-setup-source.yml` exercises the composite from the exact workflow revision in an external caller. Verify both SHAs before adopting this pattern in production.
+- A body never calls another body. It may share setup through a composite action referenced as `$/.github/actions/<name>`, which GitHub resolves at the body's own commit ([ADR-0016](docs/99.adr/0016-resolve-shared-setup-at-the-workflow-revision.md)). `./` in a body reads the caller's checkout. `_test-setup-source.yml` proves the resolution from an external caller. The production Node bodies still keep setup inline. Measure before moving one.
 - **Job names of bodies without a `Gate`** (release, publish, deploy) are public API: checks report as `<caller-job> / <body-job>`, and a rename breaks required checks estate-wide, silently.
 - **Publishing and deploying are one body per target**, composed by the caller and gated on `release-created` ([ADR-0005](docs/99.adr/0005-publish-with-one-body-per-target.md)).
 
@@ -102,7 +102,7 @@ Rules at the boundary:
 - Every CI body ends in `Gate`: `needs:` every other job, `if: ${{ !cancelled() }}`, fails on `failure` or `cancelled`. Branch protection names only `Gate` checks — never a matrix-named job.
 - **`!cancelled()`, not `always()`**: under `always()` the `Gate` still runs while concurrency cancels the run around it and turns a superseded run into a red required check. This way it is cancelled with its run, the superseding run reports under the same name, and a job cancelled on its own (a timeout) still fails it.
 - Require success for every expected job. Only explicitly disabled work may skip. Determine eligibility from the event, inputs or validated job plan. A missing dependency result fails the gate. Draft-only skips must have a matching `ready_for_review` trigger.
-- `_ci-check`, `_ci-rust` and `_ci-gradle` accept `gate: false` for a caller that aggregates every job itself ([ADR-0010](docs/99.adr/0010-allow-callers-to-own-the-aggregate-gate.md)).
+- `_ci-check`, `_ci-rust`, `_ci-gradle` and `_coverage` accept `gate: false` for a caller that aggregates every job itself ([ADR-0010](docs/99.adr/0010-allow-callers-to-own-the-aggregate-gate.md), [ADR-0017](docs/99.adr/0017-extend-the-caller-owned-gate-to-the-coverage-body.md)).
 
 > [!IMPORTANT]
 > **A caller with a required check must not carry `paths-ignore`.** A workflow that does not trigger reports no check, and a required check that never reports blocks the merge forever. Skip inside the body, where `Gate` still reports.

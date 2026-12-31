@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
@@ -76,6 +82,53 @@ test('the setup probe resolves the workflow action independently of the caller c
     setup.runs.steps[2].with['cache-dependency-path'],
     '**/pnpm-lock.yaml'
   );
+});
+
+test('a body takes only composite actions from its own revision and pins everything else', () => {
+  type Step = { uses?: string };
+  const read = (path: string) => parse(readFileSync(path, 'utf8'));
+  const composites = new Map<string, Step[]>();
+  for (const name of readdirSync('.github/actions')) {
+    const path = `.github/actions/${name}`;
+    const { runs } = read(`${path}/action.yml`);
+    if (runs.using === 'composite') composites.set(`$/${path}`, runs.steps);
+  }
+  // `./` reads the caller's checkout. A SHA of this repository would be a
+  // second revision to audit next to the caller's pin (ADR-0016).
+  const allowed = (uses: string) =>
+    composites.has(uses) ||
+    (/^[\w-]+\/[\w./-]+@[0-9a-f]{40}$/.test(uses) &&
+      !/^kirchDev\/workflows[/@]/i.test(uses));
+  const check = (source: string, steps: Step[]) => {
+    for (const { uses } of steps)
+      assert.ok(uses === undefined || allowed(uses), `${source}: ${uses}`);
+  };
+
+  for (const [action, steps] of composites) check(action, steps);
+  for (const file of readdirSync('.github/workflows')) {
+    if (!file.startsWith('_')) continue;
+    const jobs: Record<string, Step & { steps: Step[] }> = read(
+      `.github/workflows/${file}`
+    ).jobs;
+    for (const [id, { uses, steps }] of Object.entries(jobs)) {
+      // The caller composes the jobs, so a body cannot nest another one.
+      assert.equal(uses, undefined, `${file}: ${id}`);
+      check(`${file}: ${id}`, steps);
+    }
+  }
+
+  const sha = 'a'.repeat(40);
+  for (const uses of [
+    './.github/actions/setup-node-pnpm',
+    '$/.github/actions/missing',
+    '$/.github/actions/ci-gate', // JavaScript, not composite
+    `$/.github/actions/setup-node-pnpm@${sha}`,
+    '$/.github/workflows/_ci-check.yml',
+    `kirchDev/workflows/.github/actions/setup-node-pnpm@${sha}`,
+    'actions/checkout@v7',
+    `actions/checkout@${sha.slice(1)}`
+  ])
+    assert.ok(!allowed(uses), uses);
 });
 
 test('only the single matching blob at the pinned workflow revision may execute', (t) => {
