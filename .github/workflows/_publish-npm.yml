@@ -240,7 +240,7 @@ jobs:
           const target = position(version);
           if (tag === 'latest' && process.env.RELEASE_TAG !== 'v' + version)
             fail('The packed npm version does not match the stable Git tag.');
-          const url = registry + '/' + name.replace('/', '%2f');
+          const url = registry + '/' + name.replaceAll('/', '%2f');
           async function inspect() {
             let response, metadata;
             try {

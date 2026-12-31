@@ -46,7 +46,7 @@ test('the setup probe resolves the workflow action independently of the caller c
   );
   const [, checkout, verify, action, caller] = job.steps;
   assert.deepEqual(checkout.with, {
-    repository: job.steps[0].env.SOURCE_REPO,
+    repository: 'kirchDev/workflows',
     ref: job.steps[0].env.SOURCE_SHA,
     path: 'workflow-source',
     'persist-credentials': false,

@@ -23,8 +23,8 @@ jobs:
       - name: Require an external caller and a resolved workflow revision
         # actionlint 1.7.12 predates the workflow_* properties on job.
         env: &source
-          SOURCE_REPO: &repository ${{ fromJSON(toJSON(job)).workflow_repository }}
-          SOURCE_SHA: &revision ${{ fromJSON(toJSON(job)).workflow_sha }}
+          SOURCE_REPO: ${{ fromJSON(toJSON(job)).workflow_repository }}
+          SOURCE_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
           [[ "${SOURCE_REPO,,}" == kirchdev/workflows ]]
@@ -32,8 +32,8 @@ jobs:
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: *repository
-          ref: *revision
+          repository: kirchDev/workflows
+          ref: ${{ fromJSON(toJSON(job)).workflow_sha }}
           path: workflow-source
           persist-credentials: false
           sparse-checkout: .github/actions/setup-node-pnpm

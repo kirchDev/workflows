@@ -146,7 +146,8 @@ function fixture(
         RUNNER_TEMP: root,
         GITHUB_OUTPUT: output,
         NODE_OPTIONS: '--require=./registry.cjs',
-        EXPECTED_URL: 'https://registry.npmjs.org/' + name.replace('/', '%2f'),
+        EXPECTED_URL:
+          'https://registry.npmjs.org/' + name.replaceAll('/', '%2f'),
         REPLIES: JSON.stringify(replies),
         PHASE: verify.env.PHASE,
         RELEASE_TAG: release,
