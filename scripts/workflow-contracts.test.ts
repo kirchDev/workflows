@@ -3113,54 +3113,208 @@ test('each target is one archive of the executable, and SHA256SUMS covers every 
   }
 });
 
-test('the checksum file is uploaded last, and a release that has it is never replaced', () => {
+test('release builds are independent and only the verified publisher has write access', () => {
+  const { jobs, concurrency } = parse(
+    readFileSync('.github/workflows/' + PUBLISH_RUST, 'utf8')
+  );
+  assert.equal(concurrency['cancel-in-progress'], false);
+  assert.match(concurrency.group, /tag-name/);
+  assert.equal(jobs.build.needs, 'source');
+  assert.equal(jobs.build.strategy['fail-fast'], false);
+  assert.equal(
+    jobs.build.strategy.matrix.target,
+    '${{ fromJSON(inputs.targets) }}'
+  );
+  assert.equal(jobs.source.permissions.contents, 'read');
+  assert.equal(jobs.build.permissions.contents, 'read');
+  assert.equal(jobs.binaries.permissions.contents, 'write');
+  assert.equal(jobs.binaries.name, 'Build and upload release binaries');
+  assert.deepEqual(jobs.binaries.needs, ['source', 'build']);
+  assert.equal(
+    jobs.build.steps[0].with.ref,
+    '${{ needs.source.outputs.revision }}'
+  );
+  assert.equal(jobs.build.steps[0].with['persist-credentials'], false);
+  assert.match(jobs.build.steps.at(-1).with.name, /github.run_attempt/);
+  assert.equal(jobs.binaries.steps[0].with['merge-multiple'], false);
+  assert.equal(
+    jobs.binaries.steps.some((step: { uses?: string }) =>
+      step.uses?.startsWith('actions/checkout@')
+    ),
+    false
+  );
+  assert.doesNotMatch(
+    script('Upload to the release', PUBLISH_RUST),
+    /--clobber/
+  );
+});
+
+test('release assembly requires one complete matching archive per platform in this attempt', () => {
+  const root = mkdtempSync(join(tmpdir(), 'release-matrix-'));
+  const targets = ['aarch64-unknown-linux-musl', 'x86_64-unknown-linux-musl'];
+  const prefix = 'rust-release-123-2-' + 'a'.repeat(40) + '-';
+  const dist = join(root, 'dist');
+  const assemble = (requested = targets) =>
+    publishRustRun('Verify the full release matrix', root, {
+      BINARY: 'tool',
+      TARGETS: requested.join(' '),
+      PREFIX: prefix,
+      RUNNER_TEMP: root,
+      DIST: dist
+    });
+  const put = (target: string, attempt = prefix) => {
+    const dir = join(root, 'archives', attempt + target);
+    mkdirSync(dir, { recursive: true });
+    const file = 'tool-' + target + '.tar.gz';
+    writeFileSync(join(dir, file), target);
+    const sum = spawnSync('sha256sum', [file], { cwd: dir, encoding: 'utf8' });
+    assert.equal(sum.status, 0);
+    writeFileSync(join(dir, 'SHA256SUMS'), sum.stdout);
+    return join(dir, file);
+  };
+  try {
+    put(targets[0]);
+    put(targets[1], prefix.replace('-2-', '-1-'));
+    assert.notEqual(assemble().status, 0);
+    rmSync(dist, { recursive: true });
+    put(targets[0]);
+    writeFileSync(put(targets[1]), 'different');
+    assert.notEqual(assemble().status, 0);
+    rmSync(dist, { recursive: true });
+    for (const target of targets) put(target);
+    const result = assemble();
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readdirSync(dist).sort(), [
+      'SHA256SUMS',
+      ...targets.map((t) => 'tool-' + t + '.tar.gz')
+    ]);
+    assert.equal(
+      spawnSync('sha256sum', ['--check', 'SHA256SUMS'], { cwd: dist }).status,
+      0
+    );
+    rmSync(dist, { recursive: true });
+    rmSync(join(root, 'archives'), { recursive: true });
+    put(targets[0]);
+    const dir = join(root, 'archives', prefix + targets[0]);
+    for (const file of readdirSync(dir)) {
+      writeFileSync(
+        join(root, 'archives', file),
+        readFileSync(join(dir, file))
+      );
+    }
+    rmSync(dir, { recursive: true });
+    const single = assemble([targets[0]]);
+    assert.equal(single.status, 0, single.stderr);
+    assert.deepEqual(readdirSync(dist).sort(), [
+      'SHA256SUMS',
+      'tool-' + targets[0] + '.tar.gz'
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the publisher resumes a partial release, verifies every byte and writes checksums last', () => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-publish-rust-upload-'));
   const bin = join(root, 'bin');
   const dist = join(root, 'dist');
+  const remote = join(root, 'remote');
+  const files = ['t-a.tar.gz', 't-b.tar.gz', 'SHA256SUMS'];
   mkdirSync(bin);
   mkdirSync(dist);
-  for (const file of ['t-a.tar.gz', 't-b.tar.gz', 'SHA256SUMS'])
-    writeFileSync(join(dist, file), file);
+  for (const file of files) writeFileSync(join(dist, file), file);
   writeFileSync(
     join(bin, 'gh'),
-    [
-      '#!/usr/bin/env bash',
-      'echo "$*" >> "$FAKE/calls"',
-      'case "$1 $2" in',
-      '"release view") printf "%s\\n" $(cat "$FAKE/assets") ;;',
-      '"release upload") ;;',
-      '*) echo "unexpected gh call: $*" >&2; exit 2 ;;',
-      'esac',
-      ''
-    ].join('\n'),
+    `#!/usr/bin/env bash
+set -eu
+if [[ "$1" == api ]]; then
+  [[ "$2" == repos/o/r/commits/refs%2Ftags%2Fv1.2.3 ]]
+  echo "$TAG_SHA"
+  exit
+fi
+[[ "$1" == release && "$3" == v1.2.3 && "$4" == --repo && "$5" == o/r ]]
+operation="$2"
+shift 5
+case "$operation" in
+  view) ls -1 "$REMOTE" ;;
+  download)
+    [[ "$1" == --pattern && "$3" == --dir ]]
+    cp "$REMOTE/$2" "$4/"
+    ;;
+  upload)
+    for path in "$@"; do
+      file=$(basename "$path")
+      [[ ! -e "$REMOTE/$file" ]]
+      echo "$file" >> "$CALLS"
+      cp "$path" "$REMOTE/"
+      if [[ "$MODE" == corrupt ]]; then echo wrong >> "$REMOTE/$file"; fi
+      if [[ "$MODE" == interrupt ]]; then exit 8; fi
+    done
+    ;;
+  *) exit 2 ;;
+esac
+`,
     { mode: 0o755 }
   );
-  const upload = (assets: string) => {
-    writeFileSync(join(root, 'assets'), assets);
-    writeFileSync(join(root, 'calls'), '');
+  const upload = (mode = '') => {
+    const calls = join(root, 'calls');
+    writeFileSync(calls, '');
     const run = publishRustRun('Upload to the release', root, {
-      PATH: `${bin}:${process.env.PATH}`,
-      FAKE: root,
-      TAG_NAME: 'v1.2.3',
+      PATH: bin + ':' + process.env.PATH,
+      REMOTE: remote,
+      CALLS: calls,
       DIST: dist,
-      GITHUB_REPOSITORY: 'o/r'
+      TAG_NAME: 'v1.2.3',
+      GITHUB_REPOSITORY: 'o/r',
+      REVISION: 'a'.repeat(40),
+      TAG_SHA: (mode === 'moved' ? 'b' : 'a').repeat(40),
+      MODE: mode,
+      TMPDIR: root
     });
-    return { run, calls: readFileSync(join(root, 'calls'), 'utf8').trim() };
+    return {
+      ...run,
+      uploads: readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean)
+    };
+  };
+  const reset = (assets: string[]) => {
+    rmSync(remote, { recursive: true, force: true });
+    mkdirSync(remote);
+    for (const file of assets) writeFileSync(join(remote, file), file);
   };
   try {
-    for (const partial of ['', 't-a.tar.gz']) {
-      const { run, calls } = upload(partial);
-      assert.equal(run.status, 0, run.stdout + run.stderr);
-      assert.deepEqual(calls.split('\n'), [
-        'release view v1.2.3 --repo o/r --json assets --jq .assets[].name',
-        `release upload v1.2.3 --repo o/r --clobber ${dist}/t-a.tar.gz ${dist}/t-b.tar.gz`,
-        `release upload v1.2.3 --repo o/r ${dist}/SHA256SUMS`
-      ]);
+    reset([]);
+    const fresh = upload();
+    assert.equal(fresh.status, 0, fresh.stderr);
+    assert.deepEqual(fresh.uploads, files);
+    const replay = upload();
+    assert.equal(replay.status, 0, replay.stderr);
+    assert.deepEqual(replay.uploads, []);
+    reset([]);
+    assert.equal(upload('interrupt').status, 8);
+    const resume = upload();
+    assert.equal(resume.status, 0, resume.stderr);
+    assert.deepEqual(resume.uploads, files.slice(1));
+    for (const file of files) {
+      reset([file]);
+      writeFileSync(join(remote, file), 'changed');
+      const mismatch = upload();
+      assert.notEqual(mismatch.status, 0);
+      assert.deepEqual(mismatch.uploads, []);
     }
-    const { run, calls } = upload('t-a.tar.gz SHA256SUMS');
-    assert.equal(run.status, 1);
-    assert.match(run.stdout, /already carries SHA256SUMS/);
-    assert.equal(calls.split('\n').length, 1);
+    reset(files);
+    writeFileSync(join(remote, 'SHA256SUMS'), 'changed');
+    assert.notEqual(upload().status, 0);
+    reset(['SHA256SUMS']);
+    const incomplete = upload();
+    assert.notEqual(incomplete.status, 0);
+    assert.deepEqual(incomplete.uploads, []);
+    reset([]);
+    const moved = upload('moved');
+    assert.notEqual(moved.status, 0);
+    assert.deepEqual(moved.uploads, []);
+    const broken = upload('corrupt');
+    assert.notEqual(broken.status, 0);
+    assert.deepEqual(broken.uploads, files.slice(0, 2));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
