@@ -26,12 +26,9 @@ test('every release queue keeps waiting runs and never cancels active publicatio
     '_publish-goreleaser',
     '_deploy-forge'
   ]) {
-    assert.ok(Object.hasOwn(paths, '.github/workflows/' + name + '.yml'));
-  }
-  for (const [path, rules] of Object.entries(paths) as [
-    string,
-    { ignore: string[] }
-  ][]) {
+    const path = '.github/workflows/' + name + '.yml';
+    assert.ok(Object.hasOwn(paths, path));
+    const rules = paths[path];
     const workflow = load(path);
     assert.deepEqual(rules.ignore, [
       '^unexpected key "queue" for "concurrency" section\\. expected one of "cancel-in-progress", "group"$'

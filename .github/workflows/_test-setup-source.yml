@@ -30,28 +30,32 @@ jobs:
           [[ "${SOURCE_REPO,,}" == kirchdev/workflows ]]
           [[ "${GITHUB_REPOSITORY,,}" != "${SOURCE_REPO,,}" ]]
           [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
-      # This composite has a single file. Read only that file at the
-      # immutable workflow SHA before any caller checkout exists.
-      - name: Fetch and verify the setup definition
+      # Independently look up the expected blob in the workflow tree. The
+      # runner resolves $/ before checkout and downloads the action itself.
+      - name: Identify the setup definition on the pinned workflow revision
+        id: source
         env:
           GH_TOKEN: ${{ github.token }}
           SOURCE_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
         run: |
           set -euo pipefail
-          file=.github/actions/setup-node-pnpm/action.yml
-          mkdir workflow-source
-          mkdir -p "workflow-source/$(dirname "$file")"
-          response=$(gh api "repos/kirchDev/workflows/contents/$file?ref=$SOURCE_SHA")
-          blob=$(jq -er --arg file "$file" '
-            select(.type == "file" and .path == $file and .encoding == "base64") |
-            .sha | strings | select(test("^[a-f0-9]{40}$"))
-          ' <<< "$response")
-          jq -er '.content | strings' <<< "$response" | base64 --decode > "workflow-source/$file"
-          [[ "$(git hash-object --no-filters "workflow-source/$file")" == "$blob" ]]
+          blob=$(gh api "repos/kirchDev/workflows/git/trees/$SOURCE_SHA?recursive=1" --jq '
+            select(.truncated == false) | .tree[] |
+            select(.type == "blob" and .mode == "100644" and .path == ".github/actions/setup-node-pnpm/action.yml") |
+            .sha')
+          [[ "$blob" =~ ^[0-9a-f]{40}$ ]]
+          echo "blob=$blob" >> "$GITHUB_OUTPUT"
           printf 'Setup source kirchDev/workflows@%s (blob %s)\n' "$SOURCE_SHA" "$blob"
-      - uses: ./workflow-source/.github/actions/setup-node-pnpm
+      - uses: $/.github/actions/setup-node-pnpm
+        env:
+          EXPECTED_BLOB: ${{ steps.source.outputs.blob }}
         with:
-          install: pnpm install --frozen-lockfile --ignore-scripts
+          install: |
+            set -euo pipefail
+            actual=$(git hash-object --no-filters "$GITHUB_ACTION_PATH/action.yml")
+            [[ "$actual" == "$EXPECTED_BLOB" ]]
+            printf 'Runner resolved the matching setup action (blob %s)\n' "$actual"
+            pnpm install --frozen-lockfile --ignore-scripts
       - name: Verify caller revision and installation
         run: |
           set -euo pipefail

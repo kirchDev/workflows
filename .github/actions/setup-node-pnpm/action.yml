@@ -5,7 +5,7 @@ description: Check out the caller and install dependencies with pnpm's download 
 
 # Pin this action to the same full SHA as the reusable workflows in a caller.
 # A local action path inside a reusable workflow normally resolves in the
-# caller's repository. Test the dedicated source checkout externally before
+# caller's repository. Test GitHub's $/ reference with an external caller before
 # adopting it in a production body (ADR-0006).
 inputs:
   node-version:

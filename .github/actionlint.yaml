@@ -14,3 +14,8 @@ paths:
     ignore: *queue
   .github/workflows/_deploy-forge.yml:
     ignore: *queue
+  # The same actionlint version expects an @ref on GitHub's $/ reference.
+  # The probe verifies the resolved definition against the workflow tree.
+  .github/workflows/_test-setup-source.yml:
+    ignore:
+      - '^specifying action "\$/\.github/actions/setup-node-pnpm" in invalid format because ref is missing\.'
