@@ -447,22 +447,8 @@ jobs:
   gate:
     name: Gate
     needs: [check]
-    # `!cancelled()` RATHER THAN `always()`, and the difference is not cosmetic.
-    # Under `always()` this job still runs while concurrency is cancelling the run
-    # around it, sees `cancelled` in the results and reports a FAILURE — turning a
-    # superseded run, which GitHub reports neutrally, into a red required check.
-    # This way the gate is cancelled with the run it belongs to, and the run that
-    # superseded it reports under the same name. A job cancelled on its own (a
-    # timeout, say) still fails the gate, which is correct.
-    #
-    # SKIPPED, NOT GREEN, WHEN THE CHECK NEVER RAN. On a draft the check job is
-    # skipped, and a gate that then answered `success` looked exactly like a
-    # gate whose checks had passed — a reviewer reading the PR could not tell a
-    # green result from a missing one. A skipped job still reports, so the
-    # required check is satisfied the same way, and undrafting
-    # (`ready_for_review`) starts the run that answers for real. On a push the
-    # check always runs, so this gate always judges it.
-    if: ${{ !cancelled() && inputs.gate && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && (github.event_name == 'merge_group' || inputs.test-shards != '' || needs.check.result != 'skipped') }}
+    # Draft status, not a dependency result, determines whether checks are optional.
+    if: ${{ !cancelled() && inputs.gate && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ inputs.runner }}
     permissions: {}
     steps:
@@ -475,16 +461,16 @@ jobs:
 
       - name: Check the result
         env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
+          RESULTS: ${{ needs.check.result }}
           TEST_SHARDS: ${{ inputs.test-shards }}
           PROOF_DIR: ${{ runner.temp }}/ci-check-proof
         run: |
           set -euo pipefail
+          if [[ "$RESULTS" != success ]]; then
+            echo "::error::Expected all checks to succeed, got '$RESULTS'."
+            exit 1
+          fi
           if [[ "${GITHUB_EVENT_NAME:-}" == merge_group ]]; then
-            if [[ "$RESULTS" != success ]]; then
-              echo "::error::Every merge group check must succeed (matrix result: '$RESULTS')."
-              exit 1
-            fi
             count=$(jq -er 'if type == "array" and length > 0 then length else error("Expected a non-empty check matrix") end' <<< "${TEST_SHARDS:-[1]}")
             for (( index=0; index<count; index++ )); do
               proof="$PROOF_DIR/shard-$index.sha"
@@ -494,17 +480,3 @@ jobs:
               fi
             done
           fi
-          if [[ -n "${TEST_SHARDS:-}" && "$RESULTS" != success ]]; then
-            echo "::error::Every shard must succeed (matrix result: '$RESULTS')."
-            exit 1
-          fi
-          echo "Job results: $RESULTS"
-          for result in $RESULTS; do
-            case "$result" in
-              success | skipped) ;;
-              *)
-                echo "::error::A job in this reusable workflow ended as '$result'."
-                exit 1
-                ;;
-            esac
-          done

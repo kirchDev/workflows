@@ -108,16 +108,16 @@ jobs:
 
   gate:
     name: Gate
-    needs: check
-    if: ${{ !cancelled() && inputs.gate }}
+    needs: [check]
+    if: ${{ !cancelled() && inputs.gate && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ inputs.runner }}
     permissions: {}
     steps:
-      - name: Gradle must have succeeded or been skipped
+      - name: Require check to succeed
         env:
           RESULT: ${{ needs.check.result }}
         run: |
-          case "$RESULT" in
-            success | skipped) ;;
-            *) echo "::error::Gradle ended as '$RESULT'."; exit 1 ;;
-          esac
+          if [[ "$RESULT" != success ]]; then
+            echo "::error::Expected check to succeed, got '$RESULT'."
+            exit 1
+          fi

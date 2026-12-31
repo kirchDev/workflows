@@ -657,15 +657,81 @@ test('optional aggregate gates remain on by default and reject failed or cancell
         env: {
           ...process.env,
           RESULT: result,
-          RESULTS: `success ${result}`,
+          RESULTS: name === 'rust' ? `success ${result}` : result,
           TEST_SHARDS: ''
         },
         encoding: 'utf8'
       });
       assert.equal(
         run.status,
-        ['success', 'skipped'].includes(result) ? 0 : 1,
+        result === 'success' || (name === 'rust' && result === 'skipped')
+          ? 0
+          : 1,
         run.stderr
+      );
+    }
+  }
+});
+
+test('a single required job must succeed even if GitHub reports a skip or no result', () => {
+  for (const [file, dependency, draft] of [
+    ['_ci-go', 'go', true],
+    ['_ci-gradle', 'check', true],
+    ['_ci-tofu', 'tofu', false],
+    ['_ci-e2e', 'e2e', false],
+    ['_coverage', 'report', false],
+    ['_codeql', 'analyze', true],
+    ['_ci-check', 'check', true]
+  ] as const) {
+    const { gate } = parse(
+      readFileSync('.github/workflows/' + file + '.yml', 'utf8')
+    ).jobs;
+    const step = gate.steps.find(
+      (s: { env?: Record<string, string> }) => s.env?.RESULTS || s.env?.RESULT
+    );
+    assert.ok(step, file);
+    assert.ok(
+      Object.values(step.env).includes(
+        '${{ needs.' + dependency + '.result }}'
+      ),
+      file
+    );
+    for (const result of [
+      'success',
+      'failure',
+      'cancelled',
+      'skipped',
+      '',
+      'unknown'
+    ]) {
+      const context = {
+        github: {
+          event_name: 'pull_request',
+          event: { pull_request: { draft: false } }
+        },
+        inputs: { gate: true },
+        needs: { [dependency]: { result } },
+        'cancelled()': false
+      };
+      assert.equal(evaluate(gate.if, context), true, file + ' ' + result);
+      assert.equal(
+        evaluate(gate.if, { ...context, 'cancelled()': true }),
+        false,
+        file
+      );
+      context.github.event.pull_request.draft = true;
+      assert.equal(evaluate(gate.if, context), !draft, file);
+      const run = spawnSync('bash', ['-c', step.run], {
+        env: {
+          RESULTS: result,
+          RESULT: result,
+          GITHUB_EVENT_NAME: 'pull_request'
+        }
+      });
+      assert.equal(
+        run.status,
+        result === 'success' ? 0 : 1,
+        file + ' ' + result
       );
     }
   }
@@ -1037,10 +1103,10 @@ test('push, ready pull requests and merge groups run CI while draft pull request
       runs,
       `check on ${event} (${JSON.stringify(pullRequest)})`
     );
-    // The gate judges whatever the check did: a failing check still reaches
-    // it — and its script fails on `failure` — while a skipped one skips it.
-    const checkResults = runs ? ['success', 'failure'] : ['skipped'];
-    if (event === 'merge_group') checkResults.push('skipped');
+    // A non-draft gate must inspect even a skipped dependency.
+    const checkResults = runs
+      ? ['success', 'failure', 'skipped', 'cancelled']
+      : ['skipped'];
     for (const checkResult of checkResults) {
       assert.equal(
         evaluate(gate, {

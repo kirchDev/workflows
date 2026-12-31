@@ -79,7 +79,7 @@ Rules at the boundary:
 - **`runs-on` is the `runner` input**, default `ubuntu-latest` — a caller job cannot set `runs-on`, and `app`, `gildstone` and `infrastructure` run every job on Blacksmith. `_ci-laravel.yml` and `_ci-lighthouse.yml` add `heavy-runner`; empty falls back to `runner`.
 - **Derive, don't pass** ([ADR-0001](docs/99.adr/0001-derive-a-bodys-configuration-from-the-repo.md)): topology, owner and check list are read from the repo. An input a caller must keep correct is a copy, and copies drift.
 - **Caller-supplied values reach `run:` through `env:`**, never interpolated, and **a concurrency group names its body** — `github.workflow` is the caller's name. Details in [Add a body](docs/1.guides/2.add-a-body.md).
-- **A body never calls another body or the composite action** — `uses:` takes no expression, so the ref would be hard-coded and diverge from the caller's pin ([ADR-0006](docs/99.adr/0006-keep-the-composite-action-out-of-the-bodies.md)). A caller needing "the body plus one thing" writes its own job around `.github/actions/setup-node-pnpm` instead of adding switches to a body.
+- A body never calls another body. Production bodies keep setup inline under [ADR-0006](docs/99.adr/0006-keep-the-composite-action-out-of-the-bodies.md). Only `_test-setup-source.yml` exercises the composite from the exact workflow revision in an external caller. Verify both SHAs before adopting this pattern in production.
 - **Job names of bodies without a `Gate`** (release, publish, deploy) are public API: checks report as `<caller-job> / <body-job>`, and a rename breaks required checks estate-wide, silently.
 - **Publishing and deploying are one body per target**, composed by the caller and gated on `release-created` ([ADR-0005](docs/99.adr/0005-publish-with-one-body-per-target.md)).
 
@@ -98,11 +98,10 @@ Rules at the boundary:
 ## Required CI checks
 
 - New callers use [one planned aggregate](docs/1.guides/7.plan-ci.md). Keep the existing protected names during migration. The aggregate accepts a skipped job only when the plan explicitly permits it.
-- Bodies still report `<caller-job> / Gate` by default. The following rules describe those body gates.
-
+- Bodies still report `<caller-job> / Gate` by default.
 - Every CI body ends in `Gate`: `needs:` every other job, `if: ${{ !cancelled() }}`, fails on `failure` or `cancelled`. Branch protection names only `Gate` checks — never a matrix-named job.
 - **`!cancelled()`, not `always()`**: under `always()` the `Gate` still runs while concurrency cancels the run around it and turns a superseded run into a red required check. This way it is cancelled with its run, the superseding run reports under the same name, and a job cancelled on its own (a timeout) still fails it.
-- `skipped` passes. `_ci-check.yml`'s and `_codeql.yml`'s `Gate` are skipped, not green, when their job was skipped on a draft.
+- Require success for every expected job. Only explicitly disabled work may skip. Determine eligibility from the event, inputs or validated job plan. A missing dependency result fails the gate. Draft-only skips must have a matching `ready_for_review` trigger.
 - `_ci-check`, `_ci-rust` and `_ci-gradle` accept `gate: false` for a caller that aggregates every job itself ([ADR-0010](docs/99.adr/0010-allow-callers-to-own-the-aggregate-gate.md)).
 
 > [!IMPORTANT]
@@ -110,7 +109,7 @@ Rules at the boundary:
 
 ## Migration traps
 
-All 25 repos call the bodies. A migration PR carries each trap's fix in the same change:
+Keep the following cases covered during migrations.
 
 | Repo                                                                    | What breaks                                                                                          | Same PR                                                                     |
 | :---------------------------------------------------------------------- | :--------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------- |
