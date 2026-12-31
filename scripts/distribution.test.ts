@@ -24,7 +24,7 @@ const probe = install.steps
   .join('\n');
 
 test('distribution runs only after a complete build and matching package set', () => {
-  const caller = workflow('rust-cli-smoke').jobs;
+  const caller = workflow('ci').jobs;
   assert.equal(caller.package.needs, 'build');
   assert.deepEqual(caller.distribution.needs, ['build', 'package']);
   assert.deepEqual(

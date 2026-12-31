@@ -1,0 +1,189 @@
+import { execFileSync } from 'node:child_process';
+import { appendFileSync, readFileSync } from 'node:fs';
+
+const stacks = {
+  node: /\.(?:[cm]?[jt]sx?|vue|svelte)$/,
+  php: /\.php$/,
+  rust: /\.rs$/,
+  go: /\.go$/,
+  gradle: /\.(?:java|kt|groovy|scala)$/,
+  tofu: /\.(?:tf|tofu|tfvars)$/
+};
+const profiles = new Set([
+  'always',
+  'code',
+  'docs',
+  'workflows',
+  ...Object.keys(stacks)
+]);
+
+function classify(path, workflows) {
+  // Only a workflow library can treat unrelated, standalone bodies as independent.
+  // Caller workflows, actions and shared configuration still trigger all checks.
+  if (
+    workflows &&
+    /^(?:\.github\/workflows\/_[\w-]+\.ya?ml|scripts\/[^/]+\.test\.ts)$/.test(
+      path
+    )
+  )
+    return 'workflows';
+  if (/^(?:README|docs\/.+)\.md$/.test(path)) return 'docs';
+  // Build scripts and shared configuration can affect every stack. Only
+  // classify known source files. Unknown paths always restore the full plan.
+  if (
+    !/^(?:src|lib|tests?|internal|cmd|crates|packages|apps)\//.test(path) ||
+    /(?:^|\/)(?:build\.rs|[^/]*\.config\.[^/]+|\.[^/]+)(?:\/|$)/.test(path)
+  )
+    return;
+  return Object.keys(stacks).find((key) => stacks[key].test(path));
+}
+
+function object(input) {
+  const value = JSON.parse(input);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('Expected a JSON object');
+  }
+  return value;
+}
+
+function readRules() {
+  const jobs = object(process.env.INPUT_JOBS);
+  const extra = object(process.env.INPUT_INCLUDE ?? '{}');
+  const ids = Object.keys(jobs);
+  if (
+    !ids.length ||
+    Object.keys(extra).some((key) => !Object.hasOwn(jobs, key))
+  ) {
+    throw new Error('Declare every job in jobs before adding paths');
+  }
+  return ids.map((id) => {
+    const types = [jobs[id]].flat();
+    const paths = Object.hasOwn(extra, id) ? extra[id] : [];
+    if (
+      !/^[A-Za-z_][A-Za-z0-9_-]*$/.test(id) ||
+      id === 'plan' ||
+      Object.hasOwn(Object.prototype, id) ||
+      !types.length ||
+      types.some((type) => !profiles.has(type))
+    ) {
+      throw new Error('Invalid job ID or CI profile');
+    }
+    if (
+      !Array.isArray(paths) ||
+      paths.some(
+        (path) =>
+          typeof path !== 'string' ||
+          !path ||
+          path.startsWith('/') ||
+          /(?:^|\/)\.{1,2}(?:\/|$)|[?*\\\r\n]/.test(path)
+      )
+    ) {
+      throw new Error(
+        'Extra inputs must be literal repository paths or directory prefixes'
+      );
+    }
+    return { id, types, paths };
+  });
+}
+
+function changedFiles() {
+  if (process.env.GITHUB_EVENT_NAME !== 'pull_request') return [];
+  const { pull_request: pr } = JSON.parse(
+    readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')
+  );
+  const sha = process.env.GITHUB_SHA;
+  const base = pr.base.sha;
+  const head = pr.head.sha;
+  if (
+    ![base, head, sha].every(
+      (ref) => typeof ref === 'string' && /^[a-f0-9]{40}$/.test(ref)
+    )
+  )
+    return [];
+  const git = (...args) =>
+    execFileSync('git', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  // A stale event, a head-only checkout and a shallow checkout without the
+  // merge parents all need a full run. Avoid API pagination and rename limits.
+  if (
+    git('show', '-s', '--format=%H %P', 'HEAD').toString().trim() !==
+    [sha, base, head].join(' ')
+  )
+    return [];
+  const diff = git(
+    'diff',
+    '--raw',
+    '-z',
+    '--no-renames',
+    '--no-ext-diff',
+    '--ignore-submodules=none',
+    base,
+    sha,
+    '--'
+  );
+  const entries = new TextDecoder('utf-8', { fatal: true })
+    .decode(diff)
+    .split('\0');
+  if (entries.pop() !== '' || entries.length % 2 !== 0) return [];
+  const files = [];
+  for (let i = 0; i < entries.length; i += 2) {
+    // A symlink, executable, submodule or type change can affect other jobs.
+    if (
+      !/^:(?:000000|100644) (?:000000|100644) \w+ \w+ [AMD]$/.test(
+        entries[i]
+      ) ||
+      /[\r\n\\]/.test(entries[i + 1])
+    )
+      return [];
+    files.push(entries[i + 1]);
+  }
+  return files;
+}
+
+const rules = readRules();
+const mode = process.env.INPUT_MODE ?? 'shadow';
+if (!['select', 'shadow'].includes(mode))
+  throw new Error('Expected select or shadow');
+let files = [];
+try {
+  files = changedFiles();
+} catch {
+  console.log(
+    '::notice::Cannot establish the complete change set. Running all jobs.'
+  );
+}
+
+const full = Object.fromEntries(rules.map(({ id }) => [id, true]));
+const workflows = rules.some(({ types }) => types.includes('workflows'));
+const selected = new Set(
+  rules.filter(({ types }) => types.includes('always')).map(({ id }) => id)
+);
+let complete = files.length > 0;
+for (const path of files) {
+  const profile = classify(path, workflows);
+  if (!profile) {
+    complete = false;
+    break;
+  }
+  let covered = false;
+  for (const { id, types, paths } of rules) {
+    if (
+      types.includes(profile) ||
+      (profile !== 'docs' && types.includes('code')) ||
+      paths.some((p) => (p.endsWith('/') ? path.startsWith(p) : p === path))
+    ) {
+      selected.add(id);
+      covered = true;
+    }
+  }
+  if (!covered && profile !== 'docs') complete = false;
+}
+const proposed =
+  complete && selected.size > 0
+    ? Object.fromEntries(rules.map(({ id }) => [id, selected.has(id)]))
+    : full;
+const jobs = mode === 'select' ? proposed : full;
+console.log(`CI plan (${mode}): ${JSON.stringify(proposed)}`);
+appendFileSync(
+  process.env.GITHUB_OUTPUT,
+  `jobs=${JSON.stringify(jobs)}\nproposed=${JSON.stringify(proposed)}\n`
+);
