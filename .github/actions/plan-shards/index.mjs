@@ -1,4 +1,12 @@
-import { appendFileSync, readFileSync, realpathSync, statSync } from 'node:fs';
+import {
+  appendFileSync,
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  realpathSync
+} from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 
 function parse(input, name) {
@@ -15,15 +23,24 @@ function readTestsFile(file) {
     const workspace = realpathSync(process.env.GITHUB_WORKSPACE || '.');
     const path = realpathSync(resolve(workspace, file));
     const local = relative(workspace, path);
-    if (
-      !isAbsolute(local) &&
-      local !== '..' &&
-      !local.startsWith(`..${sep}`) &&
-      statSync(path).isFile()
-    ) {
-      return new TextDecoder('utf-8', { fatal: true }).decode(
-        readFileSync(path)
+    if (!isAbsolute(local) && local !== '..' && !local.startsWith(`..${sep}`)) {
+      // Inspect and read the same open file. Opening a named pipe must not
+      // block the runner while it waits for a writer.
+      const fd = openSync(
+        path,
+        constants.O_RDONLY |
+          (constants.O_NOFOLLOW ?? 0) |
+          (constants.O_NONBLOCK ?? 0)
       );
+      try {
+        if (fstatSync(fd).isFile()) {
+          return new TextDecoder('utf-8', { fatal: true }).decode(
+            readFileSync(fd)
+          );
+        }
+      } finally {
+        closeSync(fd);
+      }
     }
   } catch {
     // Filesystem errors can include the untrusted file name.

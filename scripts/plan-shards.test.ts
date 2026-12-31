@@ -32,6 +32,7 @@ function run(inputs: Record<string, string>, setup?: Setup) {
       [join(directory, action.runs.main)],
       {
         cwd: root,
+        timeout: 10000,
         encoding: 'utf8',
         env: { GITHUB_WORKSPACE: workspace, GITHUB_OUTPUT: output, ...inputs }
       }
@@ -254,3 +255,18 @@ test('a missing output destination fails without logging the matrix', () => {
     /GITHUB_OUTPUT/
   );
 });
+
+test(
+  'tests-file rejects a named pipe without waiting for input',
+  { skip: process.platform === 'win32' },
+  () => {
+    reject(
+      { 'INPUT_TESTS-FILE': 'pipe', INPUT_SHARDS: '2' },
+      /tests-file/,
+      (workspace) => {
+        const pipe = spawnSync('mkfifo', [join(workspace, 'pipe')]);
+        assert.equal(pipe.status, 0);
+      }
+    );
+  }
+);
