@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.31.1 (2026-12-31)
+
+## Performance
+
+- **ci-rust:** let pinned builds ignore the runner's stable compiler
+
 # 0.31.0 (2026-12-31)
 
 ## Features
