@@ -4,9 +4,9 @@ name: Setup Node and pnpm
 description: Check out the caller and install dependencies with pnpm's download cache.
 
 # Pin this action to the same full SHA as the reusable workflows in a caller.
-# A local action path inside a reusable workflow normally resolves in the
-# caller's repository. Test GitHub's $/ reference with an external caller before
-# adopting it in a production body (ADR-0006).
+# A body here references it as $/.github/actions/setup-node-pnpm, which GitHub
+# resolves at the body's own commit. ./ would read the caller's checkout
+# (ADR-0016).
 inputs:
   node-version:
     description: Node version to install.

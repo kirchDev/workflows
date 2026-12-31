@@ -1,9 +1,11 @@
 ---
 title: 'Keep the composite action out of the bodies'
 description: 'The shared setup exists as a composite action for callers, but the bodies duplicate the steps rather than calling it.'
-status: 'accepted'
-date: '2026-09-01'
+status: 'superseded'
+date: '2026-12-31'
 ---
+
+> **Superseded by** [ADR-0016](/adr/0016-resolve-shared-setup-at-the-workflow-revision)
 
 ## Context
 
