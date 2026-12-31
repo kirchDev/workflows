@@ -8,3 +8,5 @@ paths:
     ignore: *queue
   .github/workflows/_publish-crates.yml:
     ignore: *queue
+  .github/workflows/_publish-npm.yml:
+    ignore: *queue

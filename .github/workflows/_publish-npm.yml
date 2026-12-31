@@ -52,6 +52,13 @@ on:
           only for a package whose npm side is not configured for OIDC.
         required: false
 
+# Different callers and refs can advance the same dist-tag. Keep the read,
+# publish and verification together, including while a retry waits its turn.
+concurrency:
+  group: publish-npm-${{ github.repository }}
+  cancel-in-progress: false
+  queue: max
+
 jobs:
   publish:
     name: ${{ inputs.prerelease && 'Publish prerelease' || 'Publish stable release' }}
@@ -113,6 +120,7 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
           cache: pnpm
+          cache-dependency-path: '**/pnpm-lock.yaml'
           registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
@@ -151,15 +159,17 @@ jobs:
             TAG=dev
           fi
 
-          # No release yet -- a repo fresh out of the template, whose 0.0.0
-          # manifest entry means "never released" -- leaves this empty, so fall
-          # back to the branch's own version. `|| true` because `gh release
-          # view` exits non-zero on an empty release list under `set -e`.
-          LATEST=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null || true)
-          LATEST=${LATEST#v}
-          if [ -z "$LATEST" ]; then
+          # A new repository and a failed lookup both make release view exit
+          # nonzero. Only a confirmed empty release list permits the fallback.
+          if ! LATEST=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null) || [ -z "$LATEST" ]; then
+            if ! COUNT=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+                --limit 1 --json tagName --jq 'length' 2>/dev/null) || [ "$COUNT" != 0 ]; then
+              echo "::error::Cannot determine the latest stable GitHub release."
+              exit 1
+            fi
             LATEST=$(node -p "require('./package.json').version")
           fi
+          LATEST=${LATEST#v}
 
           # Patch-bump the base so the prerelease sorts ABOVE the release it
           # follows: dev carries commits made after that release, and
@@ -174,16 +184,137 @@ jobs:
       - name: Pack
         run: pnpm pack --out "$RUNNER_TEMP/package.tgz"
 
+      - name: Check npm publication
+        id: registry
+        env:
+          PHASE: before
+          RELEASE_TAG: ${{ inputs.tag-name }}
+          PUBLISH_TAG: &npm-tag ${{ inputs.prerelease && steps.version.outputs.tag || 'latest' }}
+        run: &verify-npm |
+          node --input-type=module <<'NODE'
+          import { execFileSync } from 'node:child_process';
+          import { createHash } from 'node:crypto';
+          import { appendFileSync, createReadStream } from 'node:fs';
+
+          function fail(message) {
+            console.error('::error::' + message);
+            process.exit(1);
+          }
+
+          const archive = process.env.RUNNER_TEMP + '/package.tgz';
+          const tag = process.env.PUBLISH_TAG;
+          const before = process.env.PHASE === 'before';
+          let manifest;
+          try {
+            manifest = JSON.parse(execFileSync('tar', ['-xOzf', archive, 'package/package.json'], {
+              encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore']
+            }));
+          } catch {
+            fail('Cannot read the packed npm manifest.');
+          }
+          const registry = 'https://registry.npmjs.org';
+          const { name, version, publishConfig = {} } = manifest ?? {};
+          const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+          if (manifest?.private || !record(publishConfig) || publishConfig.access === 'restricted' ||
+              Object.entries(publishConfig).some(([key, value]) =>
+                /(^|:)registry$/i.test(key) && value !== registry && value !== registry + '/'))
+            fail('Only public npm packages on registry.npmjs.org are supported.');
+          if (typeof name !== 'string' || name.length > 214 ||
+              !/^(?:@[a-z0-9][a-z0-9._-]*\/)?[a-z0-9][a-z0-9._-]*$/.test(name))
+            fail('Invalid public npm package name.');
+          const hash = createHash('sha512');
+          for await (const chunk of createReadStream(archive)) hash.update(chunk);
+          const integrity = 'sha512-' + hash.digest('base64');
+          if (!before && integrity !== process.env.PACKED_INTEGRITY)
+            fail('The npm archive changed after the initial registry check.');
+
+          // Compare only versions produced for this channel. In dev.N-SHA the
+          // run number must advance numerically, including from 9 to 10.
+          function position(value) {
+            const parts = typeof value === 'string' &&
+              /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(dev|dev-main)\.([1-9]\d*)-[a-f0-9]{7})?$/.exec(value);
+            if (!parts || (parts[4] ?? 'latest') !== tag)
+              fail('Cannot order this npm version on the intended dist-tag.');
+            return [parts[1], parts[2], parts[3], parts[5] ?? '0'].map(BigInt);
+          }
+          const target = position(version);
+          if (tag === 'latest' && process.env.RELEASE_TAG !== 'v' + version)
+            fail('The packed npm version does not match the stable Git tag.');
+          const url = registry + '/' + name.replaceAll('/', '%2f');
+          async function inspect() {
+            let response, metadata;
+            try {
+              response = await fetch(url, {
+                headers: { accept: 'application/vnd.npm.install-v1+json' },
+                credentials: 'omit', redirect: 'error', cache: 'no-store',
+                signal: AbortSignal.timeout(10000)
+              });
+              if (response.status !== 200 && response.status !== 404) return 'unavailable';
+              metadata = await response.json();
+            } catch {
+              // Never log a registry body, URL or raw network exception.
+              return 'unavailable';
+            }
+            if (response.status === 404 && metadata?.error === 'Not found') return 'absent';
+            if (response.status !== 200 || metadata?.name !== name ||
+                !record(metadata.versions) || !record(metadata['dist-tags']))
+              fail('Invalid npm package metadata.');
+            const { versions } = metadata;
+            const current = metadata['dist-tags'][tag];
+            if (current !== undefined && current !== version) {
+              const prior = position(current);
+              const index = target.findIndex((value, i) => value !== prior[i]);
+              if (index < 0 || target[index] < prior[index])
+                fail('Refusing to move the npm dist-tag backwards or replace an equal version.');
+            }
+            if (!Object.hasOwn(versions, version)) {
+              if (current === version) return 'pending';
+              const prior = current ?? Object.keys(versions)[0];
+              if (!prior || versions[prior]?.name !== name || versions[prior].version !== prior)
+                fail('Incomplete npm version metadata.');
+              return 'absent';
+            }
+            const entry = versions[version];
+            if (entry?.name !== name || entry.version !== version || entry.dist?.integrity !== integrity)
+              fail('The published npm name, version or integrity does not match the archive.');
+            return current === version ? 'verified' : 'pending';
+          }
+
+          let canPublish = before;
+          let previous;
+          for (let attempt = 1; attempt <= 5; attempt++) {
+            const state = await inspect();
+            if (state === 'unavailable') console.log('The public npm registry read failed.');
+            if (state === 'verified') {
+              console.log('Verified the npm archive and dist-tag.');
+              if (before) appendFileSync(process.env.GITHUB_OUTPUT, 'publish=false\n');
+              process.exit(0);
+            }
+            // Never turn partial visibility into permission to write on a later read.
+            if (state === 'pending') canPublish = false;
+            if (canPublish && state === 'absent' && previous === 'absent') {
+              appendFileSync(process.env.GITHUB_OUTPUT, `publish=true\nintegrity=${integrity}\n`);
+              process.exit(0);
+            }
+            previous = state;
+            if (attempt < 5) await new Promise(resolve => setTimeout(resolve, 2000 * attempt));
+          }
+          fail('Could not verify the npm archive and dist-tag within five attempts.');
+          NODE
+
       - name: Install bumpthis
+        if: steps.registry.outputs.publish == 'true'
         uses: kirchDev/bumpthis@b806109ffb50784e5f1289496152751d6006de77 # bumpthis-v0.13.0
         with:
           version: bumpthis-v0.13.0
           command: --version
 
       - name: Publish
+        id: upload
+        if: steps.registry.outputs.publish == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          PUBLISH_TAG: ${{ inputs.prerelease && steps.version.outputs.tag || 'latest' }}
+          PUBLISH_TAG: *npm-tag
         run: |
           set -euo pipefail
           archive="$RUNNER_TEMP/package.tgz"
@@ -195,3 +326,14 @@ jobs:
             unset NODE_AUTH_TOKEN
             bumpthis publish npm "$archive" --tag "$PUBLISH_TAG" --provenance --write
           fi
+
+      # A failed command may still have reached npm. Check the result without
+      # masking that failure or making a second write.
+      - name: Verify npm publication
+        if: ${{ !cancelled() && (steps.upload.outcome == 'success' || steps.upload.outcome == 'failure') }}
+        env:
+          PHASE: after
+          RELEASE_TAG: ${{ inputs.tag-name }}
+          PACKED_INTEGRITY: ${{ steps.registry.outputs.integrity }}
+          PUBLISH_TAG: *npm-tag
+        run: *verify-npm

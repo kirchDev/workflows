@@ -1,0 +1,61 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Test external setup resolution (reusable)
+
+# Acceptance test for ADR-0006. Only a separate repository can demonstrate
+# that the composite comes from this workflow while checkout uses the caller.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Linux runner for the external caller.
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    name: Verify setup revision
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Require an external caller and a resolved workflow revision
+        # actionlint 1.7.12 predates the workflow_* properties on job.
+        env:
+          SOURCE_REPO: ${{ fromJSON(toJSON(job)).workflow_repository }}
+          SOURCE_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "${SOURCE_REPO,,}" == kirchdev/workflows ]]
+          [[ "${GITHUB_REPOSITORY,,}" != "${SOURCE_REPO,,}" ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      # This composite has a single file. Read only that file at the
+      # immutable workflow SHA before any caller checkout exists.
+      - name: Fetch and verify the setup definition
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          file=.github/actions/setup-node-pnpm/action.yml
+          mkdir workflow-source
+          mkdir -p "workflow-source/$(dirname "$file")"
+          response=$(gh api "repos/kirchDev/workflows/contents/$file?ref=$SOURCE_SHA")
+          blob=$(jq -er --arg file "$file" '
+            select(.type == "file" and .path == $file and .encoding == "base64") |
+            .sha | strings | select(test("^[a-f0-9]{40}$"))
+          ' <<< "$response")
+          jq -er '.content | strings' <<< "$response" | base64 --decode > "workflow-source/$file"
+          [[ "$(git hash-object --no-filters "workflow-source/$file")" == "$blob" ]]
+          printf 'Setup source kirchDev/workflows@%s (blob %s)\n' "$SOURCE_SHA" "$blob"
+      - uses: ./workflow-source/.github/actions/setup-node-pnpm
+        with:
+          install: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Verify caller revision and installation
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          test -f pnpm-lock.yaml
+          pnpm --version
+          printf 'Caller checkout %s@%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"

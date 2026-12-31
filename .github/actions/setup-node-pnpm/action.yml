@@ -1,32 +1,12 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-action.json
 
 name: Setup Node and pnpm
-description: >-
-  Checkout, pnpm, Node with the pnpm store cached, and a frozen install — the
-  four steps every Node body opened with, wordlessly duplicated in each.
+description: Check out the caller and install dependencies with pnpm's download cache.
 
-# A COMPOSITE ACTION, NOT A REUSABLE WORKFLOW, and the difference is the point:
-# this runs inside the caller's job and adds no runner. A workflow would start a
-# second job, which is exactly the overhead these steps are not worth.
-#
-# THIS IS THE EXTENSION POINT — the answer to "what if a body almost fits". A
-# repo that needs the setup plus something of its own writes its own job and
-# puts this first, instead of forking a body it could otherwise only take whole:
-#
-#   jobs:
-#     custom:
-#       runs-on: ubuntu-latest
-#       steps:
-#         - uses: kirchDev/workflows/.github/actions/setup-node-pnpm@9f3c1a2
-#         - run: pnpm something-only-this-repo-does
-#
-# THE BODIES IN THIS REPO DELIBERATELY DO NOT USE IT. A reusable workflow
-# resolves `./…` against the CALLER's workspace, not its own repository, so a
-# body would have to name `kirchDev/workflows/…@<ref>` in full — and `uses:`
-# takes no expression, so that ref would be hard-coded. A caller pinning the
-# body to one SHA would then silently run an action from another. The four
-# setup steps stay duplicated in the bodies for that reason; four lines are
-# cheaper than a pin that lies.
+# Pin this action to the same full SHA as the reusable workflows in a caller.
+# A local action path inside a reusable workflow normally resolves in the
+# caller's repository. Test the dedicated source checkout externally before
+# adopting it in a production body (ADR-0006).
 inputs:
   node-version:
     description: Node version to install.
@@ -46,14 +26,16 @@ runs:
   steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
+        persist-credentials: false
         fetch-depth: ${{ inputs.fetch-depth }}
 
-    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+    - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
     - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
       with:
         node-version: ${{ inputs.node-version }}
         cache: pnpm
+        cache-dependency-path: '**/pnpm-lock.yaml'
 
     # Passed through `env` rather than interpolated into the script: an
     # interpolated value becomes part of the script TEXT before the shell sees

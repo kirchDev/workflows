@@ -7,6 +7,9 @@ inputs:
   include:
     description: JSON map from job IDs to extra paths. End a directory with a slash.
     default: '{}'
+  events:
+    description: JSON map from event-specific job IDs to allowed CI event names.
+    default: '{}'
   mode:
     description: shadow runs everything and reports the selection. select applies it.
     default: shadow

@@ -3403,12 +3403,13 @@ test('npm publishes the packed archive once with the selected credentials', () =
       (step: { name: string }) => step.name === 'Pack'
     );
     assert.equal(steps[pack - 1].name, 'Compute prerelease version');
-    const install = steps[pack + 1];
+    assert.equal(steps[pack + 1].name, 'Check npm publication');
+    const install = steps[pack + 2];
     assert.match(install.uses, /^kirchDev\/bumpthis@[a-f0-9]{40}$/);
     assert.match(install.with.version, /^bumpthis-v\d+\.\d+\.\d+$/);
     assert.equal(install.with.command, '--version');
-    assert.equal(steps[pack + 2].name, 'Publish');
-    assert.deepEqual(steps[pack + 2].env, {
+    assert.equal(steps[pack + 3].name, 'Publish');
+    assert.deepEqual(steps[pack + 3].env, {
       NODE_AUTH_TOKEN: '${{ secrets.NPM_TOKEN }}',
       PUBLISH_TAG:
         "${{ inputs.prerelease && steps.version.outputs.tag || 'latest' }}"
