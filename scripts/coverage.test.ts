@@ -48,6 +48,12 @@ function write(root: string, files: Files) {
   }
 }
 
+function runStep(script: string, cwd: string, workspace: string) {
+  const env = { PATH: process.env.PATH, GITHUB_WORKSPACE: workspace };
+  const run = spawnSync('bash', ['-ec', script], { cwd, env });
+  assert.equal(run.status, 0, String(run.stderr));
+}
+
 // As in actions/download-artifact v8.0.2: a name wins over a pattern and has to
 // exist, a pattern may match nothing, and a single match gets no directory.
 function download(root: string, options: Inputs, artifacts: Artifacts) {
@@ -79,8 +85,7 @@ function read(inputs: Inputs, artifacts: Artifacts): string[] {
     for (const step of jobs.report.steps) {
       if (step.if !== undefined && !evaluate(step.if, values)) continue;
       if (step.run) {
-        const run = spawnSync('bash', ['-ec', step.run], { cwd: root });
-        assert.equal(run.status, 0, String(run.stderr));
+        runStep(step.run, root, root);
         continue;
       }
       const options = Object.fromEntries(
@@ -185,6 +190,29 @@ test('an old report never stands in for a missing part', () => {
       read(split(1, 2, pattern), { ...unit, 'coverage-slow-2': part('') }),
       ['unit 1', '']
     );
+  }
+});
+
+test('the job empties only its workspace and stops without one', () => {
+  const { run } = jobs.report.steps.find((step: { run?: string }) => step.run);
+  const root = mkdtempSync(join(tmpdir(), 'coverage-'));
+  try {
+    write(root, { 'other/file': '', 'work/.git/config': '', 'work/a/b': '' });
+    const cwd = join(root, 'other');
+    runStep(run, cwd, join(root, 'work'));
+    assert.deepEqual(readdirSync(root, { recursive: true }).sort(), [
+      'other',
+      'other/file',
+      'work'
+    ]);
+    // Without a PATH no command can run, so a missing guard deletes nothing.
+    for (const env of [{ PATH: '' }, { PATH: '', GITHUB_WORKSPACE: '' }]) {
+      const stopped = spawnSync('/bin/bash', ['-ec', run], { cwd, env });
+      assert.notEqual(stopped.status, 0);
+      assert.match(String(stopped.stderr), /GITHUB_WORKSPACE/u);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

@@ -37,8 +37,8 @@ on:
           Glob for the artifacts of a split test suite, such as `coverage-*`.
           Replaces `artifact` and skips the checkout. Each artifact gets a
           directory of its own name, so every path in `reports` starts with that
-          name. At least two have to match, because a single one gets no
-          directory.
+          name. At least two have to match. A single one gets no directory, and
+          the job fails because its path does not exist.
         required: false
         type: string
         default: ''
@@ -75,7 +75,9 @@ jobs:
 
       - name: Delete what a reused runner left behind
         if: inputs.artifact-pattern != ''
-        run: find . -mindepth 1 -delete
+        run: |
+          cd "${GITHUB_WORKSPACE:?}"
+          find . -mindepth 1 -delete
 
       # The reports come from whichever job produced them — this body never
       # runs a test suite itself, so it stays free of every stack it serves.
