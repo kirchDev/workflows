@@ -2,7 +2,7 @@
 
 # 🤖 workflows
 
-**Write a CI workflow once — every repo in the estate runs it**
+**Compose CI from shared checks and product-owned workflows**
 
 </div>
 
@@ -11,10 +11,10 @@
 ```yaml
 jobs:
   promotion-pr:
-    uses: kirchDev/workflows/.github/workflows/_promotion-pr.yml@9f3c1a2 # v0.1.0
+    uses: kirchDev/workflows/.github/workflows/_promotion-pr.yml@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
 ```
 
-That's it. A repo carries a stub with the trigger; the workflow body lives here, once.
+The caller chooses the trigger and the jobs to run. kirchDev/workflows maintains shared checks and branch policy. Products own their integrations under [ADR-0015](docs/99.adr/0015-keep-product-workflows-with-the-product.md).
 
 ## 🤔 Why
 
@@ -42,22 +42,22 @@ on:
 jobs:
   promotion-pr:
     name: Promotion PR
-    uses: kirchDev/workflows/.github/workflows/_promotion-pr.yml@9f3c1a2 # v0.1.0
+    uses: kirchDev/workflows/.github/workflows/_promotion-pr.yml@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
 ```
 
 Then delete the body that used to live in that file. Nothing else moves. List `stage` in the trigger even on a repo that has no `stage` branch — a filter naming a branch that doesn't exist is a no-op, and it keeps the stub identical everywhere.
 
 > [!IMPORTANT]
-> A called workflow's jobs report as `<caller-job> / <body-job>`, so the check that was `Open or update dev → main PR` becomes `Promotion PR / Open or update the draft PR`. Any **branch-protection rule requiring the old name keeps waiting for a check that will never arrive.** Update the rule in the same change, once per repo.
+> A called workflow's jobs report as `<caller-job> / <body-job>`, so the check that was `Open or update dev → main PR` becomes `Promotion PR / Open or update the draft PR`. Any **branch-protection rule requiring the old name keeps waiting for a check that will never arrive.** Keep the old name reporting until the new check passes, then update the rule. Verify another PR before removing the old check.
 
 ## 📦 Available workflows
 
 A **body** is prefixed with `_` and runs only via `workflow_call`. Anything without the prefix is an ordinary workflow — including this repo's own stubs.
 
-25 bodies in six groups: **branch flow** (`_promotion-pr.yml`), **releasing** (`_release-please.yml`, `_release-owned-files.yml`, `_publish-npm.yml`, `_publish-goreleaser.yml`, `_publish-rust-binaries.yml`), **deploying** (`_deploy-forge.yml`), **CI** (`_ci-check.yml`, plus one body per stack — Node, Laravel, Go, OpenTofu, Rust, Gradle, E2E, Lighthouse), **reporting and short-circuits** (`_codeql.yml`, `_coverage.yml`, `_verified.yml`, `_record-verified.yml`, `_detect-changes.yml`, `_record-area-fingerprints.yml`), and **upkeep** (`_open-regenerated-pr.yml`, `_skills-update.yml`, `_cleanup-sync-branch.yml`).
+The reusable jobs cover branch flow, releases, deployment, builds, tests, reporting and upkeep. The calling repository combines the jobs into its own dependency graph. See the [CI planning guide](docs/1.guides/7.plan-ci.md) for a complete example.
 
 <details>
-<summary>All 25 bodies, and why <code>ci.yml</code> is not one of them</summary>
+<summary>Shared workflows and the jobs composed by each caller</summary>
 
 | Body                      | What it does                                            | Status      |
 | :------------------------ | :------------------------------------------------------ | :---------- |
@@ -67,6 +67,10 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 | `_release-owned-files.yml` | Refuses `dev` edits to files owned by bumpthis or release-please | ✅ reusable |
 | `_publish-npm.yml`        | npm publish — stable from the tag, prerelease from a branch | ✅ reusable |
 | `_publish-goreleaser.yml` | Signed Terraform provider artifacts                     | ✅ reusable |
+| `_publish-crates.yml` | Publish and verify the explicitly enabled crates from a tagged workspace | ✅ reusable |
+| `_build-rust-cli.yml` | Build and smoke-test native CLI archives on each supported platform | ✅ reusable |
+| `_test-cli-distribution.yml` | Test the packaged command and installation on native runners | ✅ reusable |
+| `_build-duxt-site.yml` | Static sites for existing callers during migration to kirchDev/duxt | ✅ reusable |
 | `_publish-rust-binaries.yml` | Static Linux binaries of a Rust CLI, with SHA-256 checksums, on its release | ✅ reusable |
 | `_deploy-forge.yml`       | Laravel Forge deployment, with a `validate-secrets` job  | ✅ reusable |
 | `_ci-check.yml`           | The gate 11 repos run, derived from `package.json`       | ✅ reusable |
@@ -87,17 +91,13 @@ A **body** is prefixed with `_` and runs only via `workflow_call`. Anything with
 | `_open-regenerated-pr.yml` | Regenerates files and opens a PR only if they changed  | ✅ reusable |
 | `_cleanup-sync-branch.yml` | Deletes a bot's re-pointed sync branch after its PR merged | ✅ reusable |
 
-`ci.yml` is the one workflow that does not become a single body. Its 24 variants are four families — 11 repos running one gate, 5 Node libraries, 2 Laravel packages, 3 Terraform providers — plus three repos with pipelines of their own. Every family now has its body, and the three outliers compose from the pieces rather than hand over their pipeline.
-
-Two bodies were written **ahead of their second caller**, against this repo's usual rule. `app` has Lighthouse and no E2E; `gildstone` has E2E — already as a local `workflow_call` body — and no Lighthouse. They are the same gattung (Laravel plus a JS frontend), so each holds the half the other is missing. `oggsbreinig` is a third repo of that shape with no `ci.yml` yet, and `saas-template` exists to produce more. Waiting there would mean the third repo starts by copying eighty lines.
-
-What stays repo-owned: `infrastructure`'s `plan` and `apply` — and `linear-github-sync`'s Cloudflare Workers deploy. Laravel Forge deploys call `_deploy-forge.yml`.
+In `ci.yml`, each caller chooses the relevant languages and platforms. Application-specific work stays local, including infrastructure plans, applies and the Cloudflare Workers deployment for linear-github-sync. Shared Laravel Forge deployments use `_deploy-forge.yml`.
 
 </details>
 
 ## ✨ Features
 
-- **🤖 Body and stub** — the trigger stays in the repo it fires in, the logic lives here. A stub is 8 lines and has nothing left to drift.
+- **🤖 Bodies and callers** — each repository owns its triggers, runner choices, secrets and deployment policy.
 - **🧭 Topology detection** — the promotion PR finds its own target by asking whether a `stage` branch exists. No flag, no second variant.
 - **🛡️ Pinned by SHA** — callers pin a commit, so a push here reaches nobody until a bump PR is reviewed and merged.
 - **🔐 Named secrets** — a stub hands over exactly what its body needs, never `secrets: inherit`.
@@ -145,7 +145,7 @@ The one real axis is the language set, so it is the one input:
 ```yaml
 jobs:
   codeql:
-    uses: kirchDev/workflows/.github/workflows/_codeql.yml@9f3c1a2 # v0.1.0
+    uses: kirchDev/workflows/.github/workflows/_codeql.yml@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
     with:
       languages: '["actions", "go", "javascript-typescript"]'
 ```
@@ -162,7 +162,7 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: kirchDev/workflows/.github/workflows/_release-please.yml@9f3c1a2 # v0.1.0
+    uses: kirchDev/workflows/.github/workflows/_release-please.yml@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
     with:
       environment: release # limited to `main` in the calling repo
     secrets:
@@ -174,7 +174,7 @@ jobs:
     permissions:
       contents: read
       id-token: write
-    uses: kirchDev/workflows/.github/workflows/_publish-npm.yml@9f3c1a2 # v0.1.0
+    uses: kirchDev/workflows/.github/workflows/_publish-npm.yml@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
     with:
       tag-name: ${{ needs.release-please.outputs.tag-name }}
 ```
@@ -183,7 +183,9 @@ jobs:
 
 The workflow builds the package, sets the prerelease version when requested and runs `pnpm pack`. bumpthis publishes that archive with provenance through npm Trusted Publishing. Callers without a trusted publisher can pass `NPM_TOKEN` explicitly to select `npm publish` for the same archive. An OIDC failure stops the job.
 
-**A Rust CLI ships prebuilt binaries** through `_publish-rust-binaries.yml`, which builds the tag and attaches the assets to the release release-please just created. It needs no secret; the job uploads with the caller's `GITHUB_TOKEN`, so the calling job grants `contents: write`:
+**Rust workspaces** can use `_publish-crates.yml` from the tagged push to `main`. Configure the `crates-io` environment and Trusted Publishing. Only packages declaring `publish = ["crates-io"]` participate. Cargo orders the missing packages. The final check reads back each registry archive, validates its checksum and compares Cargo’s recorded revision to the checkout or, for unchanged versions, its history.
+
+**Rust CLI releases** use `_publish-rust-binaries.yml`. Read-only runners build the targets in parallel at the same tag revision. Only the publisher receives `contents: write` through the caller's `GITHUB_TOKEN`.
 
 ```yaml
   binaries:
@@ -202,7 +204,7 @@ The workflow builds the package, sets the prerelease version when requested and 
 | `working-directory` | `.` | Directory of the `Cargo.toml` whose package defines the binary |
 | `binary` | derived | The bin target to publish; needed only when the package defines more than one |
 | `targets` | `["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]` | JSON array of Linux musl target triples |
-| `runner` | `ubuntu-latest` | Runner label; every target is cross-compiled on it with cargo-zigbuild |
+| `runner` | `ubuntu-latest` | Runner label for each parallel cargo-zigbuild job |
 | `timeout-minutes` | `30` | Build timeout |
 
 The asset names are the contract consumers download by. Each target is one `<binary>-<target-triple>.tar.gz`, holding only the executable `<binary>` at the archive root, and one `SHA256SUMS` in `sha256sum -c` format covers every archive:
@@ -213,7 +215,7 @@ curl -fsSLO "$base/bumpthis-aarch64-unknown-linux-musl.tar.gz"
 curl -fsSL "$base/SHA256SUMS" | sha256sum -c --ignore-missing
 ```
 
-The binaries are static musl builds, so they run in any container and on any runner without a glibc floor; a crate that links a C library needs rustls or a vendored build. The build uses `--locked`, and `cargo install` from source is unaffected. `SHA256SUMS` is uploaded last, and a release that already carries it is never replaced, so a pinned checksum stays valid. Releases have to stay mutable until the job finishes — with GitHub's immutable releases on, the upload is refused.
+The binaries are static musl builds, so they run in any container and on any runner without a glibc floor; a crate that links a C library needs rustls or a vendored build. The build uses `--locked`, and `cargo install` from source is unaffected. The publisher checks the full matrix for this attempt, compares existing assets byte for byte, uploads only missing archives and verifies them before publishing `SHA256SUMS`. It reads the checksums back too. A changed tag or mismatched asset fails the job. If a partial retry lacks an artifact from the current attempt, rerun the complete workflow. Releases have to stay mutable until the job finishes — with GitHub's immutable releases on, the upload is refused.
 
 `_release-please.yml`, `_open-regenerated-pr.yml` and `_skills-update.yml` all act as the owner's Release App, so each caller passes that App's PEM as `RELEASE_APP_PRIVATE_KEY`. `sirargonNet` and `kirch-ostendorf` may leave out `app-id` of `_open-regenerated-pr.yml`.
 
@@ -237,7 +239,7 @@ Create the environment first and limit it to the branches that need it: GitHub c
 on:
   pull_request:
     branches: [main, dev] # into main the check skips and Gate still reports
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
 
 jobs:
   release-owned-files:
@@ -275,15 +277,17 @@ The prerelease job is a second call with `prerelease: true`; it gates itself on 
 
 ## 🧪 CI
 
-CI is the one place where a body is a **job**, not a whole workflow. A single body with `run-test`, `run-coverage`, `needs-postgres` switches would turn every stub into a config file — and a value the caller maintains is a copy, which is the thing this repo exists to remove.
+For a multi-stack repository, [plan and verify the graph](docs/1.guides/7.plan-ci.md) with the `ci-plan` and `ci-gate` actions. Start in shadow mode. Check documentation-only changes, shared inputs and every supported platform before enabling selection. A stable `CI / Gate` checks the results even when some jobs can be skipped. Keep independent CodeQL rules separate.
 
-For the 11 Node repos whose CI is a set of checks, the stub is two lines of job:
+Split long suites with [time-weighted test groups](docs/1.guides/8.plan-test-shards.md) and see [CI dependency caching](docs/1.guides/9.cache-ci-dependencies.md) for lockfiles, Composer archives and runner selection. Pin each external action and workflow to its reviewed full commit SHA.
+
+For a repository with just a Node check script, a single job is sufficient.
 
 ```yaml
 jobs:
   check:
     name: CI
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@9f3c1a2 # v0.1.0
+    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
 ```
 
 A repo that commits straight onto its integration branch may add `push: branches: [dev]` to the stub's trigger: the check runs on every push and the `Gate` judges it, and only a draft pull request skips both.
@@ -353,17 +357,17 @@ Two bodies cut runtime without touching a pipeline. They are complementary — o
 ```yaml
 jobs:
   verified:
-    uses: kirchDev/workflows/.github/workflows/_verified.yml@9f3c1a2 # v0.1.0
+    uses: kirchDev/workflows/.github/workflows/_verified.yml@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
 
   check:
     needs: verified
     if: needs.verified.outputs.skip != 'true'
-    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@9f3c1a2 # v0.1.0
+    uses: kirchDev/workflows/.github/workflows/_ci-check.yml@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
 
   record-verified:
     needs: [verified, check]
     if: needs.check.result == 'success'
-    uses: kirchDev/workflows/.github/workflows/_record-verified.yml@9f3c1a2 # v0.1.0
+    uses: kirchDev/workflows/.github/workflows/_record-verified.yml@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
     with:
       tree: ${{ needs.verified.outputs.tree }}
 ```
@@ -420,7 +424,7 @@ jobs:
   custom:
     runs-on: ubuntu-latest
     steps:
-      - uses: kirchDev/workflows/.github/actions/setup-node-pnpm@9f3c1a2 # v0.1.0
+      - uses: kirchDev/workflows/.github/actions/setup-node-pnpm@54754bd1c870ecac49a83b0e64f0e66dd8de7ff3 # v0.30.0
       - run: pnpm something-only-this-repo-does
 ```
 
