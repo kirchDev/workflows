@@ -482,6 +482,22 @@ and `all-features: true`. Use `cache-shared-key` consistently when a trusted bra
 run should populate the cache consumed by pull requests. A cache written by a PR
 serves that PR's reruns, not other PRs.
 
+Optional `test-split` takes part of a test name as cargo prints it, such as
+`import::tests`, and splits every platform into two jobs. `Rust (<platform>, split)`
+runs the tests whose name contains it. `Rust (<platform>, rest)` runs fmt, Clippy
+and all other tests and writes the cache. `Gate` requires both. Empty keeps the
+single job.
+
+With Rust's built-in test harness, doctests included, every test runs in exactly
+one of the two jobs. A new or renamed test is never lost, and a name that matches
+nothing leaves all tests in `rest`. A target with `harness = false` gets the same
+arguments and has to support both a name filter and `--skip`. If it ignores
+`--skip`, tests can go missing while both jobs stay green.
+
+Each platform needs a second runner that repeats the setup and the build. Before
+keeping the split, compare the time until your gate reports, including the wait
+for that runner.
+
 Optional `profile-debug: line-tables-only` reduces dev/test debug information
 while keeping file/line backtraces. Empty preserves the repository's profiles.
 The override is set before restoring the Rust cache, so its `CARGO` environment
