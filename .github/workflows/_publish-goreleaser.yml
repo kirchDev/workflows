@@ -46,6 +46,7 @@ on:
 # the whole release workflow, including release creation (see the guide).
 concurrency:
   group: publish-goreleaser
+  queue: max
   cancel-in-progress: false
 
 jobs:

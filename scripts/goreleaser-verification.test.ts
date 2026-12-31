@@ -244,6 +244,7 @@ function fixture(t: TestContext) {
 
 test('the existing job keeps its environment, native build parallelism and one non-cancelling publisher across tags', () => {
   assert.equal(body.concurrency.group, 'publish-goreleaser');
+  assert.equal(body.concurrency.queue, 'max');
   assert.equal(body.concurrency['cancel-in-progress'], false);
   assert.equal(job.name, 'Build and sign provider artifacts');
   assert.equal(job['runs-on'], '${{ inputs.runner }}');
