@@ -1,5 +1,16 @@
 # Changelog
 
+# 0.30.0 (2026-12-31)
+
+## Features
+
+- plan CI from merge trees and verify every expected job in shadow mode
+- publish Rust workspaces with crates.io trusted publishing
+
+## Performance
+
+- avoid compiling minisign dependencies on macOS
+
 # 0.29.0 (2026-12-31)
 
 ## Features
