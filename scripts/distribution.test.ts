@@ -112,3 +112,54 @@ ${script}`
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('Linux uses the runner package index and retries once after a refresh', () => {
+  const build = workflow('_build-rust-cli').jobs.build;
+  const musl = build.steps.find(
+    (step: { name?: string }) => step.name === 'Install musl'
+  );
+  for (const [name, step] of [
+    ['musl-tools', musl],
+    ['minisign', install.steps.at(-2)]
+  ]) {
+    const run = (mode: string) =>
+      spawnSync(
+        'bash',
+        [
+          '-eo',
+          'pipefail',
+          '-c',
+          `
+      installs=0
+      sudo() {
+        echo "$*"
+        if [[ "$2" == update ]]; then
+          [[ "$MODE" != broken-index ]]
+          return
+        fi
+        installs=$((installs+1))
+        [[ "$MODE" == warm || ( "$MODE" == stale && $installs == 2 ) ]]
+      }
+      ${step.run}
+    `
+        ],
+        {
+          env: { ...process.env, RUNNER_OS: 'Linux', MODE: mode },
+          encoding: 'utf8'
+        }
+      );
+    const command = 'apt-get install -y --no-install-recommends ' + name + '\n';
+    const warm = run('warm');
+    assert.equal(warm.status, 0, warm.stderr);
+    assert.equal(warm.stdout, command);
+    const stale = run('stale');
+    assert.equal(stale.status, 0, stale.stderr);
+    assert.equal(stale.stdout, command + 'apt-get update\n' + command);
+    const unavailable = run('unavailable');
+    assert.notEqual(unavailable.status, 0);
+    assert.equal(unavailable.stdout, stale.stdout);
+    const broken = run('broken-index');
+    assert.notEqual(broken.status, 0);
+    assert.equal(broken.stdout, command + 'apt-get update\n');
+  }
+});
