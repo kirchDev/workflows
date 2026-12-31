@@ -102,7 +102,7 @@ Rules at the boundary:
 - Every CI body ends in `Gate`: `needs:` every other job, `if: ${{ !cancelled() }}`, fails on `failure` or `cancelled`. Branch protection names only `Gate` checks — never a matrix-named job.
 - **`!cancelled()`, not `always()`**: under `always()` the `Gate` still runs while concurrency cancels the run around it and turns a superseded run into a red required check. This way it is cancelled with its run, the superseding run reports under the same name, and a job cancelled on its own (a timeout) still fails it.
 - Require success for every expected job. Only explicitly disabled work may skip. Determine eligibility from the event, inputs or validated job plan. A missing dependency result fails the gate. Draft-only skips must have a matching `ready_for_review` trigger.
-- `_ci-check`, `_ci-rust` and `_ci-gradle` accept `gate: false` for a caller that aggregates every job itself ([ADR-0010](docs/99.adr/0010-allow-callers-to-own-the-aggregate-gate.md)).
+- `_ci-check`, `_ci-rust`, `_ci-gradle` and `_coverage` accept `gate: false` for a caller that aggregates every job itself ([ADR-0010](docs/99.adr/0010-allow-callers-to-own-the-aggregate-gate.md), [ADR-0017](docs/99.adr/0017-extend-the-caller-owned-gate-to-the-coverage-body.md)).
 
 > [!IMPORTANT]
 > **A caller with a required check must not carry `paths-ignore`.** A workflow that does not trigger reports no check, and a required check that never reports blocks the merge forever. Skip inside the body, where `Gate` still reports.

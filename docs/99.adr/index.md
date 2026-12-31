@@ -26,3 +26,4 @@ This log holds decisions about **this repository**: what a body may assume, what
 | [ADR-0014](/adr/0014-read-every-key-from-github-secrets)                               | Read every key from GitHub secrets                               | Accepted   | 2026-12-22 |
 | [ADR-0015](/adr/0015-keep-product-workflows-with-the-product)                          | Keep product workflows with the product                          | Accepted   | 2026-12-31 |
 | [ADR-0016](/adr/0016-resolve-shared-setup-at-the-workflow-revision)                    | Resolve shared setup at the workflow revision                    | Accepted   | 2026-12-31 |
+| [ADR-0017](/adr/0017-extend-the-caller-owned-gate-to-the-coverage-body)                | Extend the caller-owned gate to the coverage body                | Accepted   | 2026-12-31 |
