@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Test external setup resolution (reusable)
+
+# Acceptance test for ADR-0006. Only a separate repository can demonstrate
+# that the composite comes from this workflow while checkout uses the caller.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Linux runner for the external caller.
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    name: Verify setup revision
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Require an external caller and a resolved workflow revision
+        # actionlint 1.7.12 predates the workflow_* properties on job.
+        env: &source
+          SOURCE_REPO: &repository ${{ fromJSON(toJSON(job)).workflow_repository }}
+          SOURCE_SHA: &revision ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "${SOURCE_REPO,,}" == kirchdev/workflows ]]
+          [[ "${GITHUB_REPOSITORY,,}" != "${SOURCE_REPO,,}" ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: *repository
+          ref: *revision
+          path: workflow-source
+          persist-credentials: false
+          sparse-checkout: .github/actions/setup-node-pnpm
+      - name: Verify composite revision
+        env: *source
+        run: |
+          set -euo pipefail
+          [[ "$(git -C workflow-source rev-parse HEAD)" == "$SOURCE_SHA" ]]
+          test -f workflow-source/.github/actions/setup-node-pnpm/action.yml
+          printf 'Setup source %s@%s\n' "$SOURCE_REPO" "$SOURCE_SHA"
+      - uses: ./workflow-source/.github/actions/setup-node-pnpm
+        with:
+          install: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Verify caller revision and installation
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          test -f pnpm-lock.yaml
+          pnpm --version
+          printf 'Caller checkout %s@%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"
