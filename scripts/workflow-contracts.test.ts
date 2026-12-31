@@ -527,6 +527,177 @@ test('toolchain install names the toolchain unless rustup 1.28+ reads the pin fi
   }
 });
 
+test('excluding the image compiler requires opt-in and one active root pin', () => {
+  const { on, jobs } = parse(
+    readFileSync('.github/workflows/_ci-rust.yml', 'utf8')
+  );
+  const option = on.workflow_call.inputs['cache-pinned-toolchain-only'];
+  assert.equal(option.type, 'boolean');
+  assert.equal(option.default, false);
+  const install = jobs.build.steps.find(
+    (s: { id?: string }) => s.id === 'install'
+  );
+  for (const [os, directory, enabled, expected] of [
+    ['Linux', '.', false, false],
+    ['Linux', '.', true, true],
+    ['macOS', '.', true, true],
+    ['Windows', '.', true, false],
+    ['Linux', 'crate', true, false],
+    ['Linux', '.\ncrate', true, false]
+  ] as const) {
+    assert.equal(
+      evaluate(install.env.CACHE_PIN_ONLY, {
+        runner: { os },
+        inputs: {
+          'working-directory': directory,
+          'cache-pinned-toolchain-only': enabled
+        }
+      }),
+      expected
+    );
+  }
+
+  const root = mkdtempSync(join(tmpdir(), 'workflow-cache-pin-'));
+  const output = join(root, 'output');
+  const host = 'x86_64-unknown-linux-gnu';
+  const pin = join(root, 'rust-toolchain.toml');
+  const run = (channel: string, env: NodeJS.ProcessEnv = {}) => {
+    writeFileSync(output, '');
+    const name = `${channel}-${host}`;
+    const result = spawnSync('bash', ['-c', install.run], {
+      cwd: root,
+      encoding: 'utf8',
+      env: {
+        PATH: `${root}:${process.env.PATH}`,
+        GITHUB_WORKSPACE: root,
+        GITHUB_OUTPUT: output,
+        COMPONENTS: '',
+        SOURCE: 'file',
+        TOOLCHAIN: channel,
+        CACHE_PIN_ONLY: 'true',
+        ACTIVE: `${name} (overridden by '${pin}')`,
+        INSTALLED: `stable-${host} (default)\n${name} (active)`,
+        ...env
+      }
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return readFileSync(output, 'utf8').trim();
+  };
+  try {
+    git(root, 'init', '-q');
+    writeFileSync(
+      join(root, 'rustup'),
+      [
+        '#!/bin/sh',
+        'case "$*" in',
+        '  --version) echo "rustup ${RUSTUP_VERSION:-1.29.4}" ;;',
+        '  "toolchain list") echo "$INSTALLED" ;;',
+        '  "show active-toolchain") echo "$ACTIVE" ;;',
+        'esac'
+      ].join('\n'),
+      { mode: 0o755 }
+    );
+    const version = '1.100.1';
+    const name = `${version}-${host}`;
+    assert.equal(run(version), '');
+    for (const channel of ['1.101.0', version]) {
+      writeFileSync(pin, `[toolchain]\nchannel = "${channel}"\n`);
+      git(root, 'add', 'rust-toolchain.toml');
+      assert.equal(run(channel), `cache-toolchain=${channel}-${host}`);
+    }
+    for (const env of [
+      { CACHE_PIN_ONLY: 'false' },
+      { SOURCE: 'input' },
+      { RUSTUP_VERSION: '1.26.0' },
+      { RUSTC: 'custom' },
+      { CARGO_BUILD_RUSTC: 'custom' },
+      { RUSTUP_TOOLCHAIN: name },
+      { GITHUB_WORKSPACE: join(root, '..') },
+      { ACTIVE: `${name} (default)` },
+      { ACTIVE: `1.101.0-${host} (overridden by '${pin}')` },
+      { INSTALLED: `${name} (active, default)` },
+      { INSTALLED: `stable-${host} (default)\n${name} (active)\ncustom` },
+      { INSTALLED: `nightly-${host} (default)\n${name} (active)` }
+    ])
+      assert.equal(run(version, env), '', JSON.stringify(env));
+    for (const channel of [
+      '',
+      'stable',
+      'nightly-2026-10-07',
+      '1.100',
+      'custom'
+    ])
+      assert.equal(run(channel), '', channel);
+    mkdirSync(join(root, 'crate'));
+    writeFileSync(join(root, 'crate', 'rust-toolchain'), 'nightly');
+    assert.equal(run(version), '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('rust-cache filters only the exact list query and preserves argv and exit status', () => {
+  const { steps } = parse(
+    readFileSync('.github/workflows/_ci-rust.yml', 'utf8')
+  ).jobs.build;
+  const cache = steps.find(
+    (s: { name?: string }) => s.name === 'Cache the Rust build'
+  );
+  assert.equal(
+    cache.env.CI_CACHE_TOOLCHAIN,
+    '${{ steps.install.outputs.cache-toolchain }}'
+  );
+  assert.equal(cache.with.workspaces, '${{ inputs.working-directory }}');
+  assert.equal(cache.with['shared-key'], '${{ inputs.cache-shared-key }}');
+  assert.equal(cache.with['add-rust-environment-hash-key'], undefined);
+  // @actions/exec splits on spaces outside double quotes and unescapes \" inside them.
+  const command = cache.with['cmd-format'].match(
+    /^\$\{\{ steps\.install\.outputs\.cache-toolchain && 'bash -c "((?:[^"\\]|\\")+)" -- \{0\}' \|\| '\{0\}' \}\}$/u
+  );
+  assert.ok(command);
+  const root = mkdtempSync(join(tmpdir(), 'workflow-cache-cmd-'));
+  const name = '1.100.1-x86_64-unknown-linux-gnu';
+  const body = command[1].replaceAll('\\"', '"');
+  const run = (args: string[]) =>
+    spawnSync('/bin/bash', ['-c', body, '--', ...args], {
+      cwd: root,
+      encoding: 'utf8',
+      env: { PATH: root, CI_CACHE_TOOLCHAIN: name }
+    });
+  try {
+    for (const cmd of ['rustup', 'rustc', 'cargo']) {
+      writeFileSync(
+        join(root, cmd),
+        '#!/bin/sh\nprintf "%s\\0" "${0##*/}" "$@"\nexit 23\n',
+        { mode: 0o755 }
+      );
+    }
+    const list = ['rustup', 'toolchain', 'list', '--quiet'];
+    const only = run(list);
+    assert.equal(only.status, 0, only.stderr);
+    assert.equal(only.stdout, name + '\n');
+    for (const args of [
+      ['rustc', '-vV'],
+      ['rustup', 'run', name, 'rustc', '-vV'],
+      'cargo metadata --all-features --format-version 1 --no-deps'.split(' '),
+      ['cargo', 'metadata', 'a b', '*', '$HOME', '', '$(exit 1)'],
+      ['cargo', 'toolchain', 'list', '--quiet'],
+      ['rustup', 'component', 'list', '--quiet'],
+      ['rustup', 'toolchain', 'install', '--quiet'],
+      ['rustup', 'toolchain', 'list', '--verbose'],
+      list.slice(0, -1),
+      [...list, '--verbose'],
+      ['rustup', 'show', 'active-toolchain']
+    ]) {
+      const result = run(args);
+      assert.equal(result.status, 23, result.stderr);
+      assert.deepEqual(result.stdout.split('\0'), [...args, '']);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Cargo options preserve existing defaults and pass feature text as one argument', () => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-cargo-'));
   const output = join(root, 'arguments');
