@@ -18,7 +18,10 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     environment: crates-io
-    concurrency: crates-io-${{ github.repository }}
+    concurrency:
+      group: publish-crates-io-${{ github.repository }}
+      queue: max
+      cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -41,6 +44,7 @@ jobs:
             jq -r '.packages[] | select(.publish == ["crates-io"]) | [.name, .version] | @tsv' > "$RUNNER_TEMP/candidates"
           test -s "$RUNNER_TEMP/candidates"
           pending=()
+          : > "$RUNNER_TEMP/pending"
           while read -r name version; do
             [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]]
             sleep 1
@@ -51,7 +55,10 @@ jobs:
             case "$status" in
               200) jq -e --arg name "$name" --arg version "$version" \
                 '.version | .crate == $name and .num == $version and .yanked == false' "$RUNNER_TEMP/version" >/dev/null ;;
-              404) pending+=("$name") ;;
+              404)
+                pending+=("$name")
+                printf '%s\t%s\n' "$name" "$version" >> "$RUNNER_TEMP/pending"
+                ;;
               *) echo "::error::Registry lookup for $name returned $status"; exit 1 ;;
             esac
           done < "$RUNNER_TEMP/candidates"
@@ -70,3 +77,43 @@ jobs:
           args=()
           for name in "${packages[@]}"; do args+=("--package=$name"); done
           cargo publish --locked --registry crates-io "${args[@]}"
+
+      - name: Verify published workspace versions
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s "$RUNNER_TEMP/candidates"
+          while read -r name version; do
+            [[ "$name" =~ ^[a-zA-Z0-9_-]+$ && "$version" =~ ^[a-zA-Z0-9.+-]+$ ]]
+            metadata="$RUNNER_TEMP/version"
+            for delay in 1 2 4 8 16; do
+              sleep "$delay"
+              status=$(curl --silent --show-error --retry 2 --max-time 30 \
+                --user-agent "$GITHUB_REPOSITORY release workflow" \
+                --output "$metadata" --write-out '%{http_code}' \
+                "https://crates.io/api/v1/crates/$name/$version")
+              [[ "$status" == 404 ]] || break
+            done
+            if [[ "$status" != 200 ]]; then
+              echo "::error::Registry verification for $name $version returned $status"
+              exit 1
+            fi
+            expected=$(jq -er --arg name "$name" --arg version "$version" \
+              '.version | select(.crate == $name and .num == $version and .yanked == false) | .checksum' "$metadata")
+            [[ "$expected" =~ ^[a-f0-9]{64}$ ]]
+            archive="$RUNNER_TEMP/$name-$version.crate"
+            curl --fail --silent --show-error --retry 3 --max-time 60 \
+              --output "$archive" "https://static.crates.io/crates/$name/$name-$version.crate"
+            printf '%s  %s\n' "$expected" "$archive" | sha256sum --check -
+            # Cargo records the checkout in the archive. This is a consistency
+            # check alongside Trusted Publishing, not a provenance attestation.
+            source=$(tar -xOzf "$archive" "$name-$version/.cargo_vcs_info.json" |
+              jq -er '.git | select(.dirty != true) | .sha1')
+            [[ "$source" =~ ^[0-9a-f]{40}$ ]]
+            if grep -Fqx -- "$name"$'\t'"$version" "$RUNNER_TEMP/pending"; then
+              test "$source" = "$GITHUB_SHA"
+            else
+              # A workspace release may leave some crate versions unchanged.
+              git merge-base --is-ancestor "$source" "$GITHUB_SHA"
+            fi
+          done < "$RUNNER_TEMP/candidates"
