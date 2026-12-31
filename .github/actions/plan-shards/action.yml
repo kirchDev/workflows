@@ -1,0 +1,29 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-action.json
+
+name: Plan test shards
+description: Balance caller-supplied test IDs across a GitHub Actions matrix using previous runtimes.
+
+inputs:
+  tests:
+    description: Nonempty JSON array of unique test IDs. Supply either tests or tests-file.
+    required: false
+  tests-file:
+    description: Path to a JSON test array inside the caller's workspace.
+    required: false
+  timings:
+    description: JSON object mapping test IDs to nonnegative durations in seconds.
+    required: false
+    default: '{}'
+  shards:
+    description: Positive integer number of jobs, capped at 256 and the number of tests.
+    required: true
+
+outputs:
+  matrix:
+    description: JSON matrix with one include entry per job, each containing a one-based shard number and a tests array.
+  count:
+    description: Actual number of jobs in the matrix.
+
+runs:
+  using: node24
+  main: index.mjs
