@@ -325,12 +325,6 @@ jobs:
   # Adding, renaming or removing a job in this body therefore never touches a
   # branch-protection rule again. Same rule as everywhere else here: what a
   # caller would otherwise have to maintain by hand is a copy, and copies drift.
-  #
-  # `if: always()` is what makes it a check rather than a report. A skipped job
-  # reports nothing at all, and a required check that never reports does not fail
-  # the merge — it blocks it forever. This one always runs and always answers,
-  # which also settles the open question of whether `skipped` satisfies a
-  # required check: nothing here relies on the answer.
   gate:
     name: Gate
     needs: [deny, build]
@@ -345,11 +339,8 @@ jobs:
     runs-on: ${{ inputs.runner }}
     permissions: {}
     steps:
-      # `skipped` PASSES, deliberately. This body skips what the repo has no
-      # script for, and skips everything on a draft pull request — a draft
-      # cannot be merged, and a check a repo never runs is not a check it
-      # failed. `cancelled` and `failure` both fail, so a cancelled run cannot
-      # be mistaken for a green one.
+      # Reject failures and cancellations across all dependencies, then check
+      # by name that every expected job reported and only allowed skips occurred.
       - name: Every job must have succeeded or been skipped
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
@@ -365,3 +356,24 @@ jobs:
                 ;;
             esac
           done
+
+      - name: Check the Rust jobs
+        run: |
+          set -euo pipefail
+          check_job() {
+            local job=$1 result=$2 required=$3
+            case "$result:$required" in
+              success:true | success:false | skipped:false) ;;
+              *)
+                echo "::error::$job was ${result:-missing} (required: ${required:-unknown})."
+                exit 1
+                ;;
+            esac
+          }
+          check_job deny "$DENY" "$REQUIRE_DENY"
+          check_job build "$BUILD" "$REQUIRE_BUILD"
+        env:
+          DENY: ${{ needs.deny.result }}
+          BUILD: ${{ needs.build.result }}
+          REQUIRE_DENY: ${{ inputs.cargo-deny }}
+          REQUIRE_BUILD: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
