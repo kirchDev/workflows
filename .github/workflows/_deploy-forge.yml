@@ -168,7 +168,7 @@ jobs:
           COMPOSER_HOME: ${{ runner.temp }}/forge-cli
         run: |
           composer global require laravel/forge-cli:2.0.4 --no-plugins --no-scripts --no-progress --no-interaction --prefer-dist
-          echo "$COMPOSER_HOME/vendor/bin" >> "$GITHUB_PATH"
+          test -x "$COMPOSER_HOME/vendor/bin/forge"
 
       - name: Deploy to Forge
         env:
@@ -185,9 +185,10 @@ jobs:
             echo "Release: $RELEASE_TAG"
           fi
           echo ""
-          forge organization:switch "$DEPLOY_ORGANIZATION"
-          forge server:switch "$DEPLOY_SERVER"
-          forge deploy "$DEPLOY_SITE" --interval=2 --timeout=900
+          cli="$RUNNER_TEMP/forge-cli/vendor/bin/forge"
+          "$cli" organization:switch "$DEPLOY_ORGANIZATION"
+          "$cli" server:switch "$DEPLOY_SERVER"
+          "$cli" deploy "$DEPLOY_SITE" --interval=2 --timeout=900
           echo ""
           echo "✅ Forge reported completion"
 

@@ -1,6 +1,12 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -83,8 +89,11 @@ test('the Forge CLI must report success and a failed switch prevents deployment'
   const root = mkdtempSync(join(tmpdir(), 'forge-deployment-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const calls = join(root, 'calls');
+  assert.doesNotMatch(deploy.steps[1].run, /GITHUB_PATH/);
+  const bin = join(root, 'forge-cli/vendor/bin');
+  mkdirSync(bin, { recursive: true });
   writeFileSync(
-    join(root, 'forge'),
+    join(bin, 'forge'),
     `#!/bin/bash
     echo "$*" >> "$CALLS"
     if [[ "$1" == "$FAIL" ]]; then exit 17; fi
@@ -95,7 +104,8 @@ test('the Forge CLI must report success and a failed switch prevents deployment'
     writeFileSync(calls, '');
     const result = spawnSync('bash', ['-c', deploy.steps[2].run], {
       env: {
-        PATH: root + ':/usr/bin:/bin',
+        PATH: '/usr/bin:/bin',
+        RUNNER_TEMP: root,
         CALLS: calls,
         FAIL: fail,
         DEPLOY_ORGANIZATION: 'test org',
