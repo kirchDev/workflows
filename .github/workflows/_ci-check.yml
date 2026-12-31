@@ -183,6 +183,7 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
           cache: pnpm
+          cache-dependency-path: '**/pnpm-lock.yaml'
 
       - name: Set up PHP
         if: inputs.setup-php
@@ -192,8 +193,27 @@ jobs:
           tools: composer:v2
           coverage: none
 
+      # All shards install the same packages. Only the first saves a cache,
+      # with its own key for install even when a Laravel update seeded it.
+      - name: Cache Composer downloads
+        if: inputs.setup-php && strategy.job-index == 0
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &composer-downloads
+          path: ${{ runner.temp }}/composer-cache/files
+          key: composer-${{ runner.os }}-${{ runner.arch }}-php-${{ inputs.php-version }}-install-${{ hashFiles('composer.json', 'composer.lock') }}
+          restore-keys: |
+            composer-${{ runner.os }}-${{ runner.arch }}-php-${{ inputs.php-version }}-install-
+            composer-${{ runner.os }}-${{ runner.arch }}-php-${{ inputs.php-version }}-
+
+      - name: Restore Composer downloads
+        if: inputs.setup-php && strategy.job-index != 0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *composer-downloads
+
       - name: Install Composer dependencies
         if: inputs.setup-php
+        env:
+          COMPOSER_CACHE_DIR: ${{ runner.temp }}/composer-cache
         run: composer install --no-interaction --prefer-dist --optimize-autoloader
 
       # `cache: gradle` RATHER THAN `gradle/actions/setup-gradle`: first-party, no
