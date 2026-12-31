@@ -15,6 +15,17 @@ import { parse } from 'yaml';
 
 const ci = parse(readFileSync('.github/workflows/ci.yml', 'utf8'));
 const inputs = ci.jobs.plan.steps.at(-1).with;
+const action = parse(
+  readFileSync('.github/actions/ci-plan/action.yml', 'utf8')
+);
+// The runner passes every declared input to the script. An omitted one arrives
+// with its default, or empty without one.
+const omitted = Object.fromEntries(
+  Object.entries<{ default?: string }>(action.inputs).map(([name, input]) => [
+    `INPUT_${name.toUpperCase()}`,
+    input.default ?? ''
+  ])
+);
 const profiles = {
   check: 'always',
   docs: 'docs',
@@ -50,9 +61,15 @@ function fixture(
         const entry = join(cwd, path);
         mkdirSync(dirname(entry), { recursive: true });
         if (options.LINK === path) symlinkSync('elsewhere', entry);
-        else writeFileSync(entry, 'fixture');
+        else writeFileSync(entry, parents.length ? 'after' : 'before');
       }
       git('add', '-A');
+      if (options.MODE && parents.length) {
+        for (const path of files) {
+          const id = git('hash-object', '-w', path);
+          git('update-index', '--cacheinfo', `${options.MODE},${id},${path}`);
+        }
+      }
       return git(
         'commit-tree',
         git('write-tree'),
@@ -70,6 +87,7 @@ function fixture(
       head
     );
     git('update-ref', 'HEAD', sha);
+    if (options.SHALLOW) writeFileSync(join(cwd, '.git/shallow'), sha + '\n');
     const event = join(cwd, 'event');
     const output = join(cwd, 'output');
     writeFileSync(
@@ -86,19 +104,21 @@ function fixture(
         encoding: 'utf8',
         env: {
           ...process.env,
+          ...omitted,
           INPUT_JOBS: JSON.stringify(profiles),
           INPUT_MODE: 'select',
-          INPUT_INCLUDE: '{}',
           GITHUB_EVENT_NAME: 'pull_request',
           GITHUB_EVENT_PATH: event,
           GITHUB_SHA: sha,
+          GITHUB_WORKFLOW_REF:
+            'kirchDev/workflows/.github/workflows/ci.yml@refs/pull/1/merge',
           GITHUB_OUTPUT: output,
           ...options
         }
       }
     );
     assert.equal(result.status, 0, result.stderr);
-    return Object.fromEntries(
+    const outputs = Object.fromEntries(
       readFileSync(output, 'utf8')
         .trim()
         .split('\n')
@@ -107,6 +127,7 @@ function fixture(
           return [key, JSON.parse(value)];
         })
     );
+    return Object.assign(outputs, { log: result.stdout });
   } finally {
     rmSync(cwd, { force: true, recursive: true });
   }
@@ -221,6 +242,150 @@ test('only jobs applicable to the event can enter the full or selective plan', (
     go: false,
     lint: false
   });
+});
+
+const exclude = {
+  INPUT_EXCLUDE: JSON.stringify({
+    rust: ['apps/', 'docs/', '.github/workflows/site.yml'],
+    go: ['apps/', 'docs/', '.github/workflows/site.yml', 'tests/', 'AGENTS.md']
+  })
+};
+const report = (...ids: string[]) =>
+  `CI plan exclude (shadow): ${JSON.stringify(ids)}\n`;
+
+test('exclusions shrink the proposal, add one log line and never change the jobs', () => {
+  const files = ['apps/logo.svg', 'docs/a.svg', '.github/workflows/site.yml'];
+  for (const INPUT_MODE of ['select', 'shadow']) {
+    const plain = fixture(files, files, { INPUT_MODE });
+    assert.deepEqual(plain, {
+      jobs: all,
+      proposed: all,
+      log: `CI plan (${INPUT_MODE}): ${JSON.stringify(all)}\n`
+    });
+    assert.deepEqual(fixture(files, files, { ...exclude, INPUT_MODE }), {
+      jobs: all,
+      proposed: { ...all, rust: false, go: false },
+      log: plain.log + report('rust', 'go')
+    });
+  }
+});
+
+test('exclusions only remove jobs that the plan would start, and never the last one', () => {
+  // The profile selects Go for this deletion. Its list overrules the profile.
+  const deleted = fixture(['tests/main.go'], [], exclude);
+  assert.deepEqual(deleted.jobs, {
+    ...all,
+    docs: false,
+    node: false,
+    rust: false
+  });
+  assert.deepEqual(deleted.proposed, { ...deleted.jobs, go: false });
+  const page = fixture([], ['docs/a.md'], exclude);
+  assert.deepEqual(page.proposed, page.jobs);
+  assert.ok(page.log.endsWith(report()));
+  const scoped = fixture([], ['docs/a.svg'], {
+    ...exclude,
+    INPUT_EVENTS: '{"go":["push"]}'
+  });
+  assert.deepEqual(scoped.jobs, { ...all, go: false });
+  assert.deepEqual(scoped.proposed, { ...all, go: false, rust: false });
+  assert.ok(scoped.log.endsWith(report('rust')));
+  const last = fixture([], ['docs/a.svg'], {
+    INPUT_JOBS: '{"rust":"rust"}',
+    INPUT_EXCLUDE: '{"rust":["docs/"]}'
+  });
+  assert.deepEqual(last.proposed, { rust: true });
+  assert.ok(last.log.endsWith(report()));
+});
+
+test('mixed changes and moves between lists keep every job', () => {
+  const cases: [string[], string[]][] = [
+    // Plain edits. Go excludes both files, Rust only one of them.
+    [
+      ['docs/a.svg', 'AGENTS.md'],
+      ['docs/a.svg', 'AGENTS.md']
+    ],
+    [[], ['docs/a.svg', 'unlisted']],
+    [[], ['docs.svg']],
+    [[], ['AGENTS.md.orig']],
+    [['docs/a.svg'], ['tests/a.svg']],
+    [['tests/a.svg'], ['docs/a.svg']]
+  ];
+  for (const [before, after] of cases) {
+    const { log, ...plans } = fixture(before, after, exclude);
+    assert.deepEqual(plans, { jobs: all, proposed: all }, after.join());
+    assert.ok(log.endsWith(report()));
+  }
+  assert.deepEqual(fixture(['docs/a.svg'], ['apps/b.svg'], exclude).proposed, {
+    ...all,
+    rust: false,
+    go: false
+  });
+});
+
+test('file types, missing history and other events keep every job', () => {
+  for (const options of [
+    { MODE: '100755' },
+    { MODE: '120000' },
+    { MODE: '160000' },
+    { SHALLOW: 'true' },
+    { GITHUB_SHA: '0'.repeat(40) },
+    { GITHUB_EVENT_PATH: '/missing/fixture' },
+    { GITHUB_EVENT_NAME: 'push' },
+    { GITHUB_EVENT_NAME: 'pull_request_target' },
+    // Any workflow could hold the rules.
+    { GITHUB_WORKFLOW_REF: '' }
+  ]) {
+    const { log, ...plans } = fixture([], ['docs/a.svg'], {
+      ...exclude,
+      ...options
+    });
+    const message = JSON.stringify(options);
+    assert.deepEqual(plans, { jobs: all, proposed: all }, message);
+    assert.ok(log.endsWith(report()), message);
+  }
+});
+
+test('broken, contradicting and self-serving exclusions fail at planning time', () => {
+  const literal = /Excluded inputs of rust must be literal/;
+  const overlap = /rust cannot exclude "[^"]+", which overlaps/;
+  const cases: [string, RegExp, NodeJS.ProcessEnv?][] = [
+    ['{', /SyntaxError/],
+    ['[]', /Expected a JSON object/],
+    ['{"typo":["docs/"]}', /Declare every job/],
+    ['{"rust":"docs/"}', literal],
+    ['{"rust":[1]}', literal],
+    ['{"rust":[""]}', literal],
+    ['{"rust":["/docs/"]}', literal],
+    ['{"rust":["docs/../src/"]}', literal],
+    ['{"rust":["tests/*.py"]}', literal],
+    ['{"check":["docs/"]}', /check always runs/],
+    ['{"rust":[".github/"]}', overlap],
+    ['{"rust":[".github/workflows/ci.yml"]}', overlap],
+    ['{"rust":[".github/actions/ci-plan/"]}', overlap],
+    ...['docs/', 'docs/a.md'].flatMap((a) =>
+      ['docs/', 'docs/a.md'].map((b): [string, RegExp, NodeJS.ProcessEnv] => [
+        JSON.stringify({ rust: ['apps/', a] }),
+        overlap,
+        { INPUT_INCLUDE: JSON.stringify({ rust: [b] }) }
+      ])
+    )
+  ];
+  for (const [INPUT_EXCLUDE, message, options] of cases) {
+    assert.throws(
+      () => fixture([], ['README.md'], { ...options, INPUT_EXCLUDE }),
+      message,
+      INPUT_EXCLUDE
+    );
+  }
+});
+
+test('every declared input reaches the script', () => {
+  // The runner would log a default for callers that never set the input.
+  assert.equal(omitted.INPUT_EXCLUDE, '');
+  for (const name of Object.keys(omitted)) {
+    assert.throws(() => fixture([], [], { [name]: '[]' }), /Error:/, name);
+  }
 });
 
 test('invalid plans and misspelled job dependencies fail at planning time', () => {

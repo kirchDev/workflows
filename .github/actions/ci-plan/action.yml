@@ -7,6 +7,10 @@ inputs:
   include:
     description: JSON map from job IDs to extra paths. End a directory with a slash.
     default: '{}'
+  # The runner logs every default. Without one, callers that omit this input
+  # keep their logs unchanged.
+  exclude:
+    description: JSON map from job IDs to paths that cannot affect them. Reported in proposed, never applied to jobs.
   events:
     description: JSON map from event-specific job IDs to allowed CI event names.
     default: '{}'
@@ -17,7 +21,7 @@ outputs:
   jobs:
     description: JSON object with one boolean per job, including jobs that can skip.
   proposed:
-    description: JSON object showing the selection even in shadow mode.
+    description: JSON object showing the selection even in shadow mode, without the jobs that exclude rules out.
 runs:
   using: node24
   main: index.mjs
