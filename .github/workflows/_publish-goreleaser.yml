@@ -2,10 +2,9 @@
 
 name: Publish GoReleaser (reusable)
 
-# Reusable body for the three Terraform providers. The caller runs it after
-# `_release-please.yml`, gated on that body's `release-created` output.
-#
-# The three copies this replaces differed in four to six lines.
+# The caller creates the GitHub release and gates this job on release-created.
+# GoReleaser owns the build plan, packaging, checksums and detached signature.
+# Only the verified provider files are appended to that existing release.
 on:
   workflow_call:
     inputs:
@@ -19,7 +18,7 @@ on:
         type: string
         default: ubuntu-latest
       tag-name:
-        description: Tag to build from, from release-please's `tag-name` output.
+        description: Version tag of the existing GitHub release to build and verify.
         required: true
         type: string
       timeout-minutes:
@@ -30,8 +29,8 @@ on:
       environment:
         description: >-
           GitHub environment of the calling repo that holds `GPG_PRIVATE_KEY` and `GPG_PASSPHRASE`, e.g.
-          `release`. The caller then passes no secret: the job reads them from
-          the environment. Empty runs the job without one.
+          `release`. Pass both secrets by name even when using an environment.
+          Empty runs the job without one.
         required: false
         type: string
         default: ''
@@ -42,6 +41,12 @@ on:
       GPG_PASSPHRASE:
         description: Passphrase of `GPG_PRIVATE_KEY`.
         required: false
+
+# Protect the active publisher across caller names and tags. The caller queues
+# the whole release workflow, including release creation (see the guide).
+concurrency:
+  group: publish-goreleaser
+  cancel-in-progress: false
 
 jobs:
   goreleaser:
@@ -57,7 +62,7 @@ jobs:
       deployment: false
     timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
-      # GoReleaser uploads the built artifacts onto the release it builds from.
+      # Only the final step uploads missing assets.
       contents: write
     steps:
       # NO `ref:` ON THE CHECKOUT, deliberately: the next step moves onto the
@@ -80,6 +85,9 @@ jobs:
           git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" \
             fetch --no-tags --depth=1 origin "+refs/tags/$TAG_NAME:refs/tags/$TAG_NAME"
           git checkout --detach "refs/tags/$TAG_NAME"
+          # GoReleaser includes tracked docs in each ZIP. Their checkout times
+          # would change the signed hashes on every retry of the same commit.
+          git ls-files -z | xargs -0r touch -ch -d "@$(git log -1 --format=%ct)" --
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -107,8 +115,191 @@ jobs:
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
-          version: '~> v2'
-          args: release --clean
+          # Keep the resolved target format and archive writer stable on reruns.
+          version: v2.20.7
+          args: release --clean --skip=publish,announce
         env:
           GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify and append missing provider assets
+        shell: python3 -I {0}
+        env:
+          TAG_NAME: ${{ inputs.tag-name }}
+          GPG_FINGERPRINT: ${{ steps.import_gpg.outputs.fingerprint }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib, json, os, re, subprocess, time, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+          from urllib.parse import quote, urlsplit
+
+          def require(condition, message):
+              if not condition:
+                  raise SystemExit(f"::error::{message}")
+
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          repo, tag = os.environ["GITHUB_REPOSITORY"], os.environ["TAG_NAME"]
+          dist = Path("dist")
+          meta = json.loads((dist / "metadata.json").read_bytes())
+          artifacts = json.loads((dist / "artifacts.json").read_bytes())
+          config = json.loads(subprocess.check_output(["yq", "-o=json", ".", "dist/config.yaml"]))
+          ref = f"refs/tags/{tag}"
+          revision, tag_object, tag_commit = subprocess.check_output(
+              ["git", "rev-parse", "HEAD", ref, ref + "^{commit}"], text=True).splitlines()
+          project, version = meta["project_name"], meta["version"]
+          require(meta["tag"] == tag and meta["commit"] == revision == tag_commit and version == tag.removeprefix("v")
+                  and project == config["project_name"] and re.fullmatch(r"[A-Za-z0-9_-]+", project)
+                  and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.+-]+)?", version),
+                  "GoReleaser metadata does not match the checked-out release")
+          prefix = f"{project}_{version}_"
+          sums, signature = prefix + "SHA256SUMS", prefix + "SHA256SUMS.sig"
+          manifest = prefix + "manifest.json"
+
+          # Use GoReleaser's expanded targets, including its platform exclusions.
+          # An incomplete build must fail even if its own checksums are consistent.
+          targets = [target for build in config["builds"] for target in build["targets"]]
+          require(targets and len(targets) == len(set(targets)), "Missing or duplicate build targets")
+
+          def by_target(kind):
+              rows = [item for item in artifacts if item["type"] == kind]
+              require(sorted(row["target"] for row in rows) == sorted(targets), f"Incomplete {kind} target set")
+              return {row["target"]: row for row in rows}
+
+          binaries, archives = by_target("Binary"), by_target("Archive")
+          other = sorted((item["type"], item["name"]) for item in artifacts
+                         if item["type"] not in ("Metadata", "Binary", "Archive"))
+          require(other == [("Checksum", sums), ("Signature", signature)], "Unexpected GoReleaser asset set")
+          files = {}
+          for target in targets:
+              system, arch, *_ = target.split("_")
+              require(re.fullmatch(r"[a-z0-9]+_[a-z0-9]+", f"{system}_{arch}"), "Invalid provider target")
+              name = f"{prefix}{system}_{arch}.zip"
+              archive, binary = archives[target], binaries[target]
+              require(name not in files and archive["name"] == name and archive["path"] == f"dist/{name}",
+                      f"Ambiguous or misnamed ZIP for {target}")
+              files[name] = dist / name
+              with zipfile.ZipFile(files[name]) as package:
+                  exe = binary["name"]
+                  require(exe == f"{project}_v{version}" + (".exe" if system == "windows" else "")
+                          and package.namelist().count(exe) == 1 and package.getinfo(exe).file_size > 0,
+                          f"Missing or duplicate provider in {name}")
+                  with package.open(exe) as packed:
+                      require(hashlib.file_digest(packed, "sha256").hexdigest() == digest(Path(binary["path"])),
+                              f"Wrong provider in {name}")
+
+          # --skip=publish leaves release.extra_files at their source paths.
+          release = config["release"]
+          extra = release["extra_files"]
+          destination = release["github"]
+          require(release["mode"] == "append" and not release.get("disable")
+                  and f"{destination['owner']}/{destination['name']}".lower() == repo.lower()
+                  and len(extra) == 1 and extra == config["checksum"]["extra_files"]
+                  and extra[0]["glob"] == "terraform-registry-manifest.json",
+                  "Expected one signed registry manifest on an append-only release")
+          files[manifest] = Path(extra[0]["glob"])
+          contents = files[manifest].read_bytes()
+          require(contents == subprocess.check_output(["git", "show", f"HEAD:{files[manifest]}"]),
+                  "Registry manifest differs from the tagged file")
+          registry = json.loads(contents)
+          protocols = registry["metadata"]["protocol_versions"]
+          require(registry["version"] == 1 and isinstance(protocols, list) and protocols
+                  and all(isinstance(p, str) and re.fullmatch(r"[0-9]+\.[0-9]+", p) for p in protocols),
+                  "Invalid registry manifest or missing protocol versions")
+          expected = {name: digest(path) for name, path in files.items()}
+          require(sorted((dist / sums).read_text().splitlines()) ==
+                  sorted(f"{sha}  {name}" for name, sha in expected.items()),
+                  "SHA256SUMS must cover each configured ZIP and the manifest exactly once")
+
+          def verify_signature(data):
+              result = subprocess.run(["gpg", "--batch", "--no-auto-key-retrieve", "--status-fd=1",
+                                       "--verify", "-", dist / sums], input=data, capture_output=True)
+              # VALIDSIG ends with the primary fingerprint even for a signing subkey.
+              signers = [line.split()[-1] for line in result.stdout.decode().splitlines()
+                         if line.startswith("[GNUPG:] VALIDSIG ")]
+              require(result.returncode == 0 and b"[GNUPG:] GOODSIG " in result.stdout
+                      and signers == [os.environ["GPG_FINGERPRINT"].upper()],
+                      "Invalid detached signature or unexpected GPG signer")
+
+          verify_signature((dist / signature).read_bytes())
+          payloads = list(files)
+          for name in (sums, signature):
+              files[name] = dist / name
+              expected[name] = digest(files[name])
+
+          def api(path, *args):
+              return json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/{path}", *args]))
+
+          def get_release():
+              remote = api(f"git/ref/tags/{tag}")
+              current = api(f"releases/tags/{tag}")
+              require(remote["object"]["sha"] == tag_object and current["tag_name"] == tag
+                      and not current["draft"], "Release tag moved or release is not published")
+              return current
+
+          current = get_release()
+          identifier = current["id"]
+          endpoint = f"releases/{identifier}/assets"
+          upload_url = current["upload_url"].split("{", 1)[0]
+          url = urlsplit(upload_url)
+          host = urlsplit(os.environ["GITHUB_SERVER_URL"]).netloc
+          require(url.scheme == "https" and url.netloc in (host, "uploads." + host)
+                  and url.path.endswith(f"/repos/{repo}/{endpoint}"), "Unexpected release upload URL")
+
+          def inventory(first=False):
+              pages = api(endpoint + "?per_page=100", "--paginate", "--slurp")
+              require(pages and all(isinstance(page, list) for page in pages), "Invalid release asset list")
+              present = set()
+              for asset in (item for page in pages for item in page):
+                  name = asset["name"]
+                  if not name.startswith(prefix):
+                      continue
+                  require(name in files and name not in present and asset["state"] == "uploaded",
+                          f"Unexpected, duplicate or incomplete asset {name}")
+                  sha = asset.get("digest")
+                  size = files[name].stat().st_size
+                  if name == signature or not sha:
+                      data = subprocess.check_output(["gh", "api", f"repos/{repo}/releases/assets/{asset['id']}",
+                                                      "-H", "Accept: application/octet-stream"])
+                      downloaded = "sha256:" + hashlib.sha256(data).hexdigest()
+                      require(not sha or sha == downloaded, f"Download digest mismatch for {name}")
+                      sha = downloaded
+                      if name == signature:
+                          verify_signature(data)
+                          # A valid earlier signature carries its own creation time.
+                          if first:
+                              expected[name] = sha.removeprefix("sha256:")
+                          size = len(data)
+                  require(sha == "sha256:" + expected[name] and asset["size"] == size,
+                          f"Conflicting release asset {name}. Existing bytes will not be replaced.")
+                  present.add(name)
+              require(get_release()["id"] == identifier, "Release was replaced during publication")
+              return present
+
+          def upload(name):
+              url = f"{upload_url}?name={quote(name)}"
+              subprocess.run(["gh", "api", "--method", "POST", url, "--input", files[name],
+                              "-H", "Content-Type: application/octet-stream", "--silent"], check=True)
+
+          # Verify every existing asset before writing. Never repeat a POST on a
+          # lost response. Reread the complete set before each publication step.
+          present = inventory(first=True)
+          print(f"Verified {len(present)} existing provider assets for {tag} at {revision}.", flush=True)
+          for batch in (payloads, [sums], [signature]):
+              missing = set(batch) - present
+              if not missing:
+                  continue
+              required = present | missing
+              print(f"Uploading {', '.join(sorted(missing))}", flush=True)
+              with ThreadPoolExecutor(max_workers=4) as pool:
+                  list(pool.map(upload, sorted(missing)))
+              for delay in (0, 1, 2, 4):
+                  time.sleep(delay)
+                  present = inventory()
+                  if present >= required:
+                      break
+              require(present >= required, f"Missing release assets: {sorted(required - present)}")
+          require(present == set(files), "Incomplete provider release")
+          print(f"Verified {len(targets)} targets, manifest, SHA256SUMS and detached signature for {tag}.")
