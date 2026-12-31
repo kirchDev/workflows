@@ -15,6 +15,7 @@ import { runInNewContext } from 'node:vm';
 import { parse } from 'yaml';
 
 type Files = Record<string, string>;
+type Inputs = Record<string, string>;
 type Artifacts = Record<string, Files>;
 
 const { on, jobs } = parse(
@@ -49,7 +50,7 @@ function write(root: string, files: Files) {
 
 // As in actions/download-artifact v8.0.2: a name wins over a pattern and has to
 // exist, a pattern may match nothing, and a single match gets no directory.
-function download(root: string, options: Files, artifacts: Artifacts) {
+function download(root: string, options: Inputs, artifacts: Artifacts) {
   const { name, pattern = '', ...others } = options;
   assert.deepEqual(others, {}, 'the stand-in does not know these inputs');
   const matches = Object.keys(artifacts).filter((artifact) =>
@@ -63,7 +64,7 @@ function download(root: string, options: Files, artifacts: Artifacts) {
 // Runs the steps of the report job and returns the reports that
 // coverage-report reads. A reused runner has left an old report under every
 // expected path, and the repository has committed one there as well.
-function read(inputs: Files, artifacts: Artifacts): string[] {
+function read(inputs: Inputs, artifacts: Artifacts): string[] {
   const values = withDefaults(inputs);
   const listed = (reports: string) =>
     reports

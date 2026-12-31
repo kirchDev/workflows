@@ -35,9 +35,10 @@ on:
       artifact-pattern:
         description: >-
           Glob for the artifacts of a split test suite, such as `coverage-*`.
-          Replaces `artifact`. Each artifact gets a directory of its own name,
-          so every path in `reports` starts with one. At least two have to
-          match, because a single match gets no directory.
+          Replaces `artifact` and skips the checkout. Each artifact gets a
+          directory of its own name, so every path in `reports` starts with that
+          name. At least two have to match, because a single one gets no
+          directory.
         required: false
         type: string
         default: ''
