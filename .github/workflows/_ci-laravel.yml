@@ -503,11 +503,8 @@ jobs:
     runs-on: ${{ inputs.runner }}
     permissions: {}
     steps:
-      # `skipped` PASSES, deliberately. This body skips what the repo has no
-      # script for, and skips everything on a draft pull request — a draft
-      # cannot be merged, and a check a repo never runs is not a check it
-      # failed. `cancelled` and `failure` both fail, so a cancelled run cannot
-      # be mistaken for a green one.
+      # Reject failures and cancellations across all dependencies, then check
+      # by name that every expected job reported and only allowed skips occurred.
       - name: Every job must have succeeded or been skipped
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
@@ -523,3 +520,35 @@ jobs:
                 ;;
             esac
           done
+
+      - name: Check the Laravel jobs
+        env:
+          TEST: ${{ needs.test.result }}
+          POSTGRES: ${{ needs.test-pgsql.result }}
+          MYSQL: ${{ needs.test-mysql.result }}
+          MARIADB: ${{ needs.test-mariadb.result }}
+          COVERAGE: ${{ needs.coverage.result }}
+          ANALYSIS: ${{ needs.static-analysis.result }}
+          LINT: ${{ needs.lint.result }}
+          REQUIRE_MYSQL: ${{ inputs.mysql }}
+          REQUIRE_MARIADB: ${{ inputs.mariadb }}
+          REQUIRE_ANALYSIS: ${{ inputs.static-analysis-script != '' }}
+        run: |
+          set -euo pipefail
+          check_job() {
+            local job=$1 result=$2 required=$3
+            case "$result:$required" in
+              success:true | success:false | skipped:false) ;;
+              *)
+                echo "::error::$job was ${result:-missing} (required: ${required:-unknown})."
+                exit 1
+                ;;
+            esac
+          }
+          check_job test "$TEST" true
+          check_job test-pgsql "$POSTGRES" true
+          check_job test-mysql "$MYSQL" "$REQUIRE_MYSQL"
+          check_job test-mariadb "$MARIADB" "$REQUIRE_MARIADB"
+          check_job coverage "$COVERAGE" true
+          check_job static-analysis "$ANALYSIS" "$REQUIRE_ANALYSIS"
+          check_job lint "$LINT" true

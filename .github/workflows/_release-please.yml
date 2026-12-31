@@ -70,6 +70,7 @@ on:
 # one; these two did not.
 concurrency:
   group: ${{ github.workflow }}-release-please-${{ github.ref }}
+  queue: max
   cancel-in-progress: false
 
 permissions:

@@ -1,0 +1,10 @@
+# actionlint 1.7.12 predates GitHub's pending-run queue (rhysd/actionlint#657).
+# The release contract checks the value and cancellation policy on these paths.
+paths:
+  .github/workflows/_release-please.yml:
+    ignore: &queue
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
+  .github/workflows/_publish-rust-binaries.yml:
+    ignore: *queue
+  .github/workflows/_publish-crates.yml:
+    ignore: *queue
