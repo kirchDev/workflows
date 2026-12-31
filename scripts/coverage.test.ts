@@ -153,7 +153,10 @@ test('a split suite reads each report from the artifact its path names', () => {
   }
   const { reports } = split(1, 1);
   assert.deepEqual(
-    read({ ...split(1, 1), reports: reports.replace('\n', ' , ') }, artifacts),
+    read(
+      { ...split(1, 1), reports: reports.replaceAll('\n', ' , ') },
+      artifacts
+    ),
     ['unit 1', 'slow 1']
   );
 });
