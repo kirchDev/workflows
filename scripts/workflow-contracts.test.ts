@@ -3303,3 +3303,49 @@ printf '%s\\n' "${tool}" "\${NODE_AUTH_TOKEN-absent}" "$@"
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('crates.io selects only missing versions explicitly enabled for publication', () => {
+  const root = mkdtempSync(join(tmpdir(), 'publish-crates-'));
+  try {
+    const output = join(root, 'out');
+    const body = script(
+      'Select unpublished workspace versions',
+      '_publish-crates.yml'
+    );
+    const run = (status: number) =>
+      spawnSync(
+        'bash',
+        [
+          '-c',
+          `
+      cargo() { echo '{"packages":[{"name":"new","version":"1","publish":["crates-io"]},{"name":"old","version":"2","publish":["crates-io"]},{"name":"private","publish":[]},{"name":"implicit","publish":null}]}'; }
+      sleep() { :; }
+      curl() {
+        if [[ "$*" == */old/2 ]]; then
+          echo '{"version":{"crate":"old","num":"2","yanked":false}}' > "$RUNNER_TEMP/version"
+          echo 200
+        else
+          echo ${status}
+        fi
+      }
+      ${body}
+    `
+        ],
+        {
+          env: {
+            ...process.env,
+            RUNNER_TEMP: root,
+            GITHUB_OUTPUT: output,
+            GITHUB_REPOSITORY: 'test/repo'
+          },
+          encoding: 'utf8'
+        }
+      );
+    const result = run(404);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(readFileSync(output, 'utf8'), 'packages=new\n');
+    assert.notEqual(run(503).status, 0);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
