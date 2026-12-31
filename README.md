@@ -489,8 +489,8 @@ jobs:
         coverage-slow-${{ needs.coverage.outputs.slow }}/lcov.info
 ```
 
-- **Each path starts with the name of its artifact.** `download-artifact` creates these directories only for two or more matches. With a single one the job fails, so a suite with one artifact keeps using `artifact`.
-- **A missing or empty report fails the job.** With a pattern the job skips the checkout and empties the workspace first, so neither a committed nor an old report can take its place.
+- **Each path starts with the name of its artifact.** The pattern has to match at least two artifacts, otherwise the job fails. A suite with one artifact keeps using `artifact`.
+- **A missing or empty report fails the job.** With a pattern the job skips the checkout and reads only from a new temporary directory, so neither a committed nor an old report can take its place. The workspace stays as it is.
 - **A line counts as covered when any part ran it.** No part can judge a floor for the whole suite. Keep that check in a job of your own that sees them all.
 
 `_detect-changes.yml` uses the pull request API without checking out the repository.
