@@ -77,3 +77,38 @@ test('distribution runs only after a complete build and matching package set', (
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test('macOS rejects an unexpected minisign archive before extraction', () => {
+  const script = install.steps.at(-2).run;
+  const root = mkdtempSync(join(tmpdir(), 'minisign-'));
+  try {
+    const path = join(root, 'path');
+    writeFileSync(path, '');
+    const result = spawnSync(
+      'bash',
+      [
+        '-eo',
+        'pipefail',
+        '-c',
+        `curl() { echo corrupt > minisign.zip; }
+unzip() { echo extracted >> "$GITHUB_PATH"; }
+${script}`
+      ],
+      {
+        cwd: root,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          RUNNER_OS: 'macOS',
+          RUNNER_TEMP: root,
+          GITHUB_PATH: path
+        }
+      }
+    );
+    assert.notEqual(result.status, 0);
+    assert.match(result.stdout, /minisign.zip: FAILED/);
+    assert.equal(readFileSync(path, 'utf8'), '');
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

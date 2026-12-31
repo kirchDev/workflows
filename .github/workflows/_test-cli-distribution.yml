@@ -75,7 +75,18 @@ jobs:
             sudo apt-get update
             sudo apt-get install -y minisign
           else
-            brew install minisign
+            # Homebrew builds CMake from source on Intel macOS. The upstream
+            # archive contains a universal binary for both macOS runners.
+            dir=$(mktemp -d "$RUNNER_TEMP/minisign.XXXXXX")
+            cd "$dir"
+            curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+              https://github.com/jedisct1/minisign/releases/download/2.0.1/minisign-2.0.1-macos.zip \
+              --output minisign.zip
+            echo 'ee31659a00637be255009ebfe056a3cd99d7fce08bc4e48dfdabf7e89c95aea6  minisign.zip' | shasum -a 256 -c -
+            unzip -q minisign.zip minisign
+            chmod +x minisign
+            ./minisign -v
+            echo "$dir" >> "$GITHUB_PATH"
           fi
       - name: Probe native packages
         env:
