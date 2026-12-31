@@ -57,6 +57,7 @@ on:
 concurrency:
   group: publish-npm-${{ github.repository }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
@@ -119,6 +120,7 @@ jobs:
         with:
           node-version: ${{ inputs.node-version }}
           cache: pnpm
+          cache-dependency-path: '**/pnpm-lock.yaml'
           registry-url: https://registry.npmjs.org
 
       - name: Install dependencies
@@ -186,6 +188,7 @@ jobs:
         id: registry
         env:
           PHASE: before
+          RELEASE_TAG: ${{ inputs.tag-name }}
           PUBLISH_TAG: &npm-tag ${{ inputs.prerelease && steps.version.outputs.tag || 'latest' }}
         run: &verify-npm |
           node --input-type=module <<'NODE'
@@ -235,6 +238,8 @@ jobs:
             return [parts[1], parts[2], parts[3], parts[5] ?? '0'].map(BigInt);
           }
           const target = position(version);
+          if (tag === 'latest' && process.env.RELEASE_TAG !== 'v' + version)
+            fail('The packed npm version does not match the stable Git tag.');
           const url = registry + '/' + name.replace('/', '%2f');
           async function inspect() {
             let response, metadata;
@@ -328,6 +333,7 @@ jobs:
         if: ${{ !cancelled() && (steps.upload.outcome == 'success' || steps.upload.outcome == 'failure') }}
         env:
           PHASE: after
+          RELEASE_TAG: ${{ inputs.tag-name }}
           PACKED_INTEGRITY: ${{ steps.registry.outputs.integrity }}
           PUBLISH_TAG: *npm-tag
         run: *verify-npm

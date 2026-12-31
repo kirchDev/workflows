@@ -34,6 +34,7 @@ const packedIntegrity = (root: string) =>
 test('one repository serializes npm writers across callers, branches and release tags', () => {
   assert.deepEqual(workflow.concurrency, {
     group: 'publish-npm-${{ github.repository }}',
+    queue: 'max',
     'cancel-in-progress': false
   });
 });
@@ -82,7 +83,8 @@ function fixture(
   t: TestContext,
   name = '@example/package',
   version = '1.2.3',
-  tag = 'latest'
+  tag = 'latest',
+  release = 'v' + version
 ) {
   const root = mkdtempSync(join(tmpdir(), 'npm verification-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -147,6 +149,7 @@ function fixture(
         EXPECTED_URL: 'https://registry.npmjs.org/' + name.replace('/', '%2f'),
         REPLIES: JSON.stringify(replies),
         PHASE: verify.env.PHASE,
+        RELEASE_TAG: release,
         PACKED_INTEGRITY: phase === 'after' ? integrity : undefined,
         PUBLISH_TAG: tag
       }
@@ -160,6 +163,17 @@ function fixture(
   const allowed = `publish=true\nintegrity=${integrity}\n`;
   return { check, published, previous, entry, root, allowed };
 }
+
+test('a stable publication requires the exact tagged version before reading npm', (t) => {
+  const { check } = fixture(t, 'example', '1.2.3', 'latest', 'v1.2.2');
+  for (const phase of ['before', 'after'] as const) {
+    const result = check(phase, absent);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /stable Git tag/);
+    assert.equal(result.reads, 0);
+    assert.equal(result.output, '');
+  }
+});
 
 test('a verified packed archive skips both installing and running the publisher', (t) => {
   const { check, published } = fixture(t);
