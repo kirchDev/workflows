@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.29.0 (2026-12-31)
+
+## Features
+
+- build Rust CLIs and Duxt sites and test local distributions
+
 # 0.28.0 (2026-12-29)
 
 ## Breaking changes
