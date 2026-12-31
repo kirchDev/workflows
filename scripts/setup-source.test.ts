@@ -48,14 +48,27 @@ test('the setup probe resolves the workflow action independently of the caller c
   );
   const [, verify, action, caller] = job.steps;
   assert.equal(verify.env.SOURCE_SHA, job.steps[0].env.SOURCE_SHA);
-  assert.match(
-    verify.run,
-    /repos\/kirchDev\/workflows\/contents\/\$file\?ref=\$SOURCE_SHA/
+  assert.ok(
+    verify.run.includes(
+      'repos/kirchDev/workflows/git/trees/$SOURCE_SHA?recursive=1'
+    )
   );
-  assert.match(verify.run, /git hash-object --no-filters/);
-  assert.equal(
-    action.uses,
-    './workflow-source/.github/actions/setup-node-pnpm'
+  assert.equal(action.uses, '$/.github/actions/setup-node-pnpm');
+  assert.equal(action.env.EXPECTED_BLOB, '${{ steps.source.outputs.blob }}');
+  assert.equal(verify.id, 'source');
+  assert.equal(action.env.GH_TOKEN, undefined);
+  const rules = parse(readFileSync('.github/actionlint.yaml', 'utf8')).paths[
+    '.github/workflows/_test-setup-source.yml'
+  ].ignore;
+  assert.equal(rules.length, 1);
+  const pattern = new RegExp(rules[0]);
+  assert.match(
+    'specifying action "$/.github/actions/setup-node-pnpm" in invalid format because ref is missing.',
+    pattern
+  );
+  assert.doesNotMatch(
+    'specifying action "other/actions/setup-node-pnpm" in invalid format because ref is missing.',
+    pattern
   );
   assert.match(caller.run, /git rev-parse HEAD.*GITHUB_SHA/);
   assert.equal(setup.runs.steps[0].with['persist-credentials'], false);
@@ -78,44 +91,39 @@ test('only the single matching blob at the pinned workflow revision may execute'
     join(root, 'gh'),
     `#!/bin/bash
     set -eu
-    [[ "$1" == api && "$2" == "repos/kirchDev/workflows/contents/.github/actions/setup-node-pnpm/action.yml?ref=$SOURCE_SHA" ]]
+    [[ "$1" == api && "$2" == "repos/kirchDev/workflows/git/trees/$SOURCE_SHA?recursive=1" ]]
     echo "$RESPONSE"
   `,
     { mode: 0o755 }
   );
-  const fetch = (fields: object) => {
-    const cwd = mkdtempSync(join(root, 'run-'));
-    const result = spawnSync('bash', ['-c', job.steps[1].run], {
-      cwd,
-      encoding: 'utf8',
-      env: {
-        PATH: root + ':/usr/bin:/bin',
-        SOURCE_SHA: 'f'.repeat(40),
-        RESPONSE: JSON.stringify({
-          type: 'file',
-          encoding: 'base64',
-          path: file,
-          sha,
-          content: content.toString('base64'),
-          ...fields
-        })
-      }
-    });
-    if (result.status === 0)
-      assert.deepEqual(
-        readFileSync(join(cwd, 'workflow-source', file)),
-        content
-      );
-    return result.status;
+  const output = join(root, 'output');
+  const env = {
+    PATH: root + ':/usr/bin:/bin',
+    SOURCE_SHA: 'f'.repeat(40),
+    GITHUB_OUTPUT: output
   };
-  assert.equal(fetch({}), 0);
-  for (const fields of [
-    { type: 'symlink' },
-    { sha: 'b'.repeat(40) },
-    { path: 'other.yml' },
-    { encoding: 'none' },
-    { content: 'YQ==' },
-    { content: null }
-  ])
-    assert.notEqual(fetch(fields), 0);
+  const lookup = (response: string) =>
+    spawnSync('bash', ['-c', job.steps[1].run], {
+      cwd: root,
+      env: { ...env, RESPONSE: response }
+    }).status;
+  assert.equal(lookup(sha), 0);
+  assert.equal(readFileSync(output, 'utf8').trim(), 'blob=' + sha);
+  for (const invalid of ['', 'dev', sha + '\n' + sha, 'a'.repeat(41)])
+    assert.notEqual(lookup(invalid), 0);
+  writeFileSync(join(root, 'action.yml'), content);
+  writeFileSync(
+    join(root, 'pnpm'),
+    '#!/bin/bash\n[[ "$*" == "install --frozen-lockfile --ignore-scripts" ]]\n',
+    { mode: 0o755 }
+  );
+  const verify = (expected: string) =>
+    spawnSync('bash', ['-c', job.steps[2].with.install], {
+      cwd: root,
+      env: { ...env, EXPECTED_BLOB: expected, GITHUB_ACTION_PATH: root }
+    }).status;
+  assert.equal(verify(sha), 0);
+  assert.notEqual(verify('a'.repeat(40)), 0);
+  writeFileSync(join(root, 'action.yml'), 'changed');
+  assert.notEqual(verify(sha), 0);
 });
