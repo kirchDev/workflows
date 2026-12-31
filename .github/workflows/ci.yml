@@ -56,6 +56,7 @@ jobs:
     uses: ./.github/workflows/_ci-check.yml
     with:
       node-version: '26'
+      gate: false
 
   gradle:
     needs: plan
@@ -141,7 +142,7 @@ jobs:
       binary: probe
       version: '1.2.3'
 
-  # The protected name stays fixed while the inner check gate reports separately.
+  # This is the single protected check for the entire CI graph.
   gate:
     name: CI / Gate
     if: ${{ !cancelled() && github.event.pull_request.draft == false }}

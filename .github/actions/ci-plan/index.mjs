@@ -49,12 +49,23 @@ function object(input) {
 function readRules() {
   const jobs = object(process.env.INPUT_JOBS);
   const extra = object(process.env.INPUT_INCLUDE ?? '{}');
+  const events = object(process.env.INPUT_EVENTS ?? '{}');
+  const supported = new Set([
+    'pull_request',
+    'push',
+    'merge_group',
+    'workflow_dispatch'
+  ]);
   const ids = Object.keys(jobs);
   if (
     !ids.length ||
-    Object.keys(extra).some((key) => !Object.hasOwn(jobs, key))
+    [...Object.keys(extra), ...Object.keys(events)].some(
+      (key) => !Object.hasOwn(jobs, key)
+    )
   ) {
-    throw new Error('Declare every job in jobs before adding paths');
+    throw new Error(
+      'Declare every job in jobs before adding paths or event rules'
+    );
   }
   return ids.map((id) => {
     const types = [jobs[id]].flat();
@@ -82,7 +93,18 @@ function readRules() {
         'Extra inputs must be literal repository paths or directory prefixes'
       );
     }
-    return { id, types, paths };
+    const restricted = Object.hasOwn(events, id);
+    if (
+      restricted &&
+      (!Array.isArray(events[id]) ||
+        !events[id].length ||
+        events[id].some((event) => !supported.has(event)))
+    ) {
+      throw new Error('Expected a non-empty array of CI events');
+    }
+    const eligible =
+      !restricted || events[id].includes(process.env.GITHUB_EVENT_NAME);
+    return { id, types, paths, eligible };
   });
 }
 
@@ -140,6 +162,8 @@ function changedFiles() {
 }
 
 const rules = readRules();
+const active = rules.filter(({ eligible }) => eligible);
+if (!active.length) throw new Error('No CI job is eligible for this event');
 const mode = process.env.INPUT_MODE ?? 'shadow';
 if (!['select', 'shadow'].includes(mode))
   throw new Error('Expected select or shadow');
@@ -152,10 +176,12 @@ try {
   );
 }
 
-const full = Object.fromEntries(rules.map(({ id }) => [id, true]));
-const workflows = rules.some(({ types }) => types.includes('workflows'));
+const full = Object.fromEntries(
+  rules.map(({ id, eligible }) => [id, eligible])
+);
+const workflows = active.some(({ types }) => types.includes('workflows'));
 const selected = new Set(
-  rules.filter(({ types }) => types.includes('always')).map(({ id }) => id)
+  active.filter(({ types }) => types.includes('always')).map(({ id }) => id)
 );
 let complete = files.length > 0;
 for (const path of files) {
@@ -165,7 +191,7 @@ for (const path of files) {
     break;
   }
   let covered = false;
-  for (const { id, types, paths } of rules) {
+  for (const { id, types, paths } of active) {
     if (
       types.includes(profile) ||
       (profile !== 'docs' && types.includes('code')) ||
