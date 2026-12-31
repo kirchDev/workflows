@@ -1,0 +1,65 @@
+# yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
+name: Test external setup resolution (reusable)
+
+# Acceptance test for ADR-0006. Only a separate repository can demonstrate
+# that the composite comes from this workflow while checkout uses the caller.
+on:
+  workflow_call:
+    inputs:
+      runner:
+        description: Linux runner for the external caller.
+        type: string
+        default: ubuntu-latest
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    name: Verify setup revision
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 10
+    steps:
+      - name: Require an external caller and a resolved workflow revision
+        # actionlint 1.7.12 predates the workflow_* properties on job.
+        env:
+          SOURCE_REPO: ${{ fromJSON(toJSON(job)).workflow_repository }}
+          SOURCE_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          [[ "${SOURCE_REPO,,}" == kirchdev/workflows ]]
+          [[ "${GITHUB_REPOSITORY,,}" != "${SOURCE_REPO,,}" ]]
+          [[ "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+      # Independently look up the expected blob in the workflow tree. The
+      # runner resolves $/ before checkout and downloads the action itself.
+      - name: Identify the setup definition on the pinned workflow revision
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_SHA: ${{ fromJSON(toJSON(job)).workflow_sha }}
+        run: |
+          set -euo pipefail
+          blob=$(gh api "repos/kirchDev/workflows/git/trees/$SOURCE_SHA?recursive=1" --jq '
+            select(.truncated == false) | .tree[] |
+            select(.type == "blob" and .mode == "100644" and .path == ".github/actions/setup-node-pnpm/action.yml") |
+            .sha')
+          [[ "$blob" =~ ^[0-9a-f]{40}$ ]]
+          echo "blob=$blob" >> "$GITHUB_OUTPUT"
+          printf 'Setup source kirchDev/workflows@%s (blob %s)\n' "$SOURCE_SHA" "$blob"
+      - uses: $/.github/actions/setup-node-pnpm
+        env:
+          EXPECTED_BLOB: ${{ steps.source.outputs.blob }}
+        with:
+          install: |
+            set -euo pipefail
+            actual=$(git hash-object --no-filters "$GITHUB_ACTION_PATH/action.yml")
+            [[ "$actual" == "$EXPECTED_BLOB" ]]
+            printf 'Runner resolved the matching setup action (blob %s)\n' "$actual"
+            pnpm install --frozen-lockfile --ignore-scripts
+      - name: Verify caller revision and installation
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" ]]
+          test -f pnpm-lock.yaml
+          pnpm --version
+          printf 'Caller checkout %s@%s\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA"

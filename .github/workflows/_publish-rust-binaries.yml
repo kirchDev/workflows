@@ -19,7 +19,7 @@ name: Publish Rust binaries (reusable)
 # as the build runner's — not on Alpine, distroless or an older self-hosted
 # runner. A musl binary links nothing, so it runs in every container and on every
 # runner the consumers use. Every target is cross-compiled with cargo-zigbuild on
-# the ONE `runner`: a native arm64 runner would need a second runner label every
+# its own `runner` job. A native arm64 runner would need a second runner label every
 # fleet spells differently, and Zig is also the C cross-compiler crates such as
 # ring need. Not cargo-dist: it generates a workflow of its own, which is the
 # copy this repository exists to replace.
@@ -70,49 +70,68 @@ on:
         type: number
         default: 30
 
-# THE GROUP CARRIES THIS BODY'S NAME: in a called workflow `github.workflow` is
-# the CALLER's name, so a sibling body under the same caller would share it.
-# Never cancelled — a half-uploaded release is worse than a queued one.
+# Keep writers for the same tag together even across caller workflows.
+# Different versions build and publish independently.
 concurrency:
-  group: ${{ github.workflow }}-publish-rust-binaries-${{ inputs.tag-name }}
+  group: publish-rust-binaries-${{ inputs.tag-name }}
+  queue: max
   cancel-in-progress: false
 
 jobs:
-  binaries:
-    name: Build and upload release binaries
-    # Publishing must never run in a pull-request or workflow_run context.
+  source:
+    name: Resolve release revision
     if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'release'
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: ${{ inputs.timeout-minutes }}
     permissions:
-      # The assets are uploaded onto the release release-please created.
-      contents: write
+      contents: read
+    outputs:
+      revision: ${{ steps.tag.outputs.revision }}
+    steps:
+      - name: Resolve the exact tag
+        id: tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ inputs.tag-name }}
+        run: |
+          set -euo pipefail
+          git check-ref-format "refs/tags/$TAG_NAME"
+          [[ "$TAG_NAME" != -* ]]
+          tag=$(jq -rn --arg name "refs/tags/$TAG_NAME" '$name | @uri')
+          revision=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build (${{ matrix.target }})
+    needs: source
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(inputs.targets) }}
+    permissions:
+      contents: read
+    outputs:
+      binary: ${{ steps.resolve.outputs.binary }}
+      targets: ${{ steps.resolve.outputs.targets }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
     steps:
-      # NO `ref:` ON THE CHECKOUT, deliberately: the next step moves onto the
-      # validated tag. Feeding any derived value into `ref:` is what CodeQL's
-      # `actions/untrusted-checkout` flags in a `workflow_call` body, validated
-      # or not -- it cannot see the validation.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.source.outputs.revision }}
           persist-credentials: false
 
-      # A tag input must not be interpreted as a branch, PR ref or commit.
-      - name: Switch to the release tag
-        working-directory: ${{ github.workspace }}
+      - name: Check release revision
+        shell: bash
         env:
-          TAG_NAME: ${{ inputs.tag-name }}
-          GH_TOKEN: ${{ github.token }}
+          REVISION: ${{ needs.source.outputs.revision }}
         run: |
           set -euo pipefail
-          git check-ref-format "refs/tags/$TAG_NAME"
-          AUTH=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
-          git -c "http.$GITHUB_SERVER_URL/.extraheader=AUTHORIZATION: basic $AUTH" \
-            fetch --no-tags --depth=1 origin "+refs/tags/$TAG_NAME:refs/tags/$TAG_NAME"
-          git checkout --detach "refs/tags/$TAG_NAME"
-          # The archives' timestamps, so a rebuild of one tag packs the same way.
+          test "$(git rev-parse HEAD)" = "$REVISION"
           echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
 
       # Only a pin file needs installing; without one the runner's default
@@ -167,7 +186,7 @@ jobs:
             if (wanted && !bins.includes(wanted)) fail(`${pkg.name} has no bin target ${wanted}; it has: ${bins.join(", ") || "none"}.`);
             if (!wanted && bins.length !== 1) fail(`${pkg.name} defines ${bins.length} bin targets (${bins.join(", ") || "none"}); name one in the binary input.`);
             const binary = wanted || bins[0];
-            if (!/^[A-Za-z0-9_-]+$/.test(binary)) fail(`The bin target name ${binary} cannot be an asset name.`);
+            if (!/^[A-Za-z0-9_][A-Za-z0-9_-]*$/.test(binary)) fail(`The bin target name ${binary} cannot be an asset name.`);
             appendFileSync(process.env.GITHUB_OUTPUT,
               `binary=${binary}\ntargets=${targets.join(" ")}\ntarget-directory=${metadata.target_directory}\n`);
           '
@@ -187,20 +206,17 @@ jobs:
         shell: bash
         env:
           BINARY: ${{ steps.resolve.outputs.binary }}
-          TARGETS: ${{ steps.resolve.outputs.targets }}
+          TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
-          read -r -a targets <<< "$TARGETS"
-          rustup target add "${targets[@]}"
-          for target in "${targets[@]}"; do
-            cargo zigbuild --release --locked --target "$target" --bin "$BINARY"
-          done
+          rustup target add "$TARGET"
+          cargo zigbuild --release --locked --target "$TARGET" --bin "$BINARY"
 
       - name: Package the archives and checksums
         shell: bash
         env:
           BINARY: ${{ steps.resolve.outputs.binary }}
-          TARGETS: ${{ steps.resolve.outputs.targets }}
+          TARGETS: ${{ matrix.target }}
           TARGET_DIRECTORY: ${{ steps.resolve.outputs.target-directory }}
           DIST: ${{ runner.temp }}/rust-binaries
         run: |
@@ -224,21 +240,96 @@ jobs:
           (cd "$DIST" && sha256sum -- *.tar.gz > SHA256SUMS)
           cat "$DIST/SHA256SUMS"
 
-      # SHA256SUMS goes up LAST, so its presence marks a complete upload: a
-      # re-run after a partial upload replaces the archives, a re-run after a
-      # complete one refuses rather than change bytes a consumer may have pinned.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-release-${{ github.run_id }}-${{ github.run_attempt }}-${{ needs.source.outputs.revision }}-${{ matrix.target }}
+          path: ${{ runner.temp }}/rust-binaries/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  binaries:
+    name: Build and upload release binaries
+    needs: [source, build]
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: write
+    env:
+      PREFIX: rust-release-${{ github.run_id }}-${{ github.run_attempt }}-${{ needs.source.outputs.revision }}-
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ env.PREFIX }}*
+          path: ${{ runner.temp }}/archives
+          merge-multiple: false
+
+      - name: Verify the full release matrix
+        shell: bash
+        env:
+          DIST: ${{ runner.temp }}/dist
+          BINARY: ${{ needs.build.outputs.binary }}
+          TARGETS: ${{ needs.build.outputs.targets }}
+        run: |
+          set -euo pipefail
+          [[ "$BINARY" =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]]
+          read -r -a targets <<< "$TARGETS"
+          (( ${#targets[@]} > 0 ))
+          mkdir "$DIST"
+          for target in "${targets[@]}"; do
+            [[ "$target" =~ ^[a-z0-9_]+-unknown-linux-musl[a-z]*$ ]]
+            asset="$BINARY-$target.tar.gz"
+            dir="$RUNNER_TEMP/archives/$PREFIX$target"
+            # download-artifact extracts a single match directly under path.
+            if (( ${#targets[@]} == 1 )) && [[ ! -d "$dir" ]]; then dir="$RUNNER_TEMP/archives"; fi
+            (cd "$dir" && test -s "$asset" && sha256sum -- "$asset" | cmp - SHA256SUMS)
+            mv "$dir/$asset" "$DIST/"
+          done
+          (cd "$DIST" && LC_ALL=C sha256sum -- *.tar.gz > SHA256SUMS)
+
+      # Preserve existing bytes and publish the completion marker only after
+      # reading back every promised archive. Never clobber a release asset.
       - name: Upload to the release
         shell: bash
         env:
+          DIST: ${{ runner.temp }}/dist
           TAG_NAME: ${{ inputs.tag-name }}
-          DIST: ${{ runner.temp }}/rust-binaries
+          REVISION: ${{ needs.source.outputs.revision }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
+          tag=$(jq -rn --arg name "refs/tags/$TAG_NAME" '$name | @uri')
+          verify_tag() {
+            local current
+            current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$tag" --jq .sha)
+            [[ "$current" == "$REVISION" ]] || { echo "::error::Release tag moved."; exit 1; }
+          }
+          verify_tag
           assets=$(gh release view "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
-          if grep -qx 'SHA256SUMS' <<< "$assets"; then
-            echo "::error::Release $TAG_NAME already carries SHA256SUMS; its binaries are published and stay as they are."
-            exit 1
+          marker=false
+          if grep -Fqx SHA256SUMS <<< "$assets"; then marker=true; fi
+          check=$(mktemp -d)
+          verify_asset() {
+            gh release download "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --pattern "$1" --dir "$check"
+            cmp "$DIST/$1" "$check/$1" || { echo "::error::Release asset differs from the verified build."; exit 1; }
+          }
+          missing=()
+          for archive in "$DIST"/*.tar.gz; do
+            name=${archive##*/}
+            if grep -Fqx -- "$name" <<< "$assets"; then
+              verify_asset "$name"
+            else
+              missing+=("$archive")
+            fi
+          done
+          if [[ "$marker" == true ]]; then
+            (( ${#missing[@]} == 0 )) || { echo "::error::Completed release is missing an archive."; exit 1; }
+          elif (( ${#missing[@]} )); then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "${missing[@]}"
+            for archive in "${missing[@]}"; do verify_asset "${archive##*/}"; done
           fi
-          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" --clobber "$DIST"/*.tar.gz
-          gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "$DIST/SHA256SUMS"
+          verify_tag
+          if [[ "$marker" == false ]]; then
+            gh release upload "$TAG_NAME" --repo "$GITHUB_REPOSITORY" "$DIST/SHA256SUMS"
+          fi
+          verify_asset SHA256SUMS

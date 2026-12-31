@@ -213,29 +213,22 @@ jobs:
     # Skipped rather than green when the analysis was skipped on a draft — the
     # same distinction _ci-check.yml's gate draws, so a missing scan never
     # reads as a clean one.
-    if: ${{ !cancelled() && (github.event_name == 'merge_group' || needs.analyze.result != 'skipped') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ${{ inputs.runner }}
     permissions:
       contents: read
     steps:
       # `cancelled` and `failure` both fail, so a cancelled run cannot be
       # mistaken for a green one.
-      - name: Every job must have succeeded or been skipped
+      - name: Require successful CodeQL analyses
         if: github.event_name != 'merge_group'
         env:
           RESULTS: ${{ needs.analyze.result }}
         run: |
-          set -euo pipefail
-          echo "Job results: $RESULTS"
-          for result in $RESULTS; do
-            case "$result" in
-              success | skipped) ;;
-              *)
-                echo "::error::A job in this reusable workflow ended as '$result'."
-                exit 1
-                ;;
-            esac
-          done
+          if [[ "$RESULTS" != success ]]; then
+            echo "::error::Expected all analyses to succeed, got '$RESULTS'."
+            exit 1
+          fi
 
       - name: Require successful merge-group analyses
         if: github.event_name == 'merge_group'

@@ -183,11 +183,56 @@ test('shadow reports the proposal and runs the full graph', () => {
   assert.equal(result.proposed.docs, true);
 });
 
+test('only jobs applicable to the event can enter the full or selective plan', () => {
+  const events = {
+    INPUT_EVENTS: '{"docs":["pull_request"],"go":["push","merge_group"]}'
+  };
+  assert.deepEqual(fixture([], ['unknown'], events).jobs, {
+    ...all,
+    go: false
+  });
+  assert.deepEqual(fixture([], ['src/main.go'], events).jobs, {
+    ...all,
+    docs: false,
+    node: false,
+    rust: false,
+    go: false
+  });
+  for (const event of ['push', 'merge_group', 'workflow_dispatch']) {
+    const result = fixture([], ['README.md'], {
+      ...events,
+      GITHUB_EVENT_NAME: event
+    });
+    assert.deepEqual(result.jobs, {
+      ...all,
+      docs: false,
+      go: event !== 'workflow_dispatch'
+    });
+  }
+  const shadow = fixture([], ['README.md'], {
+    ...events,
+    INPUT_MODE: 'shadow'
+  });
+  assert.deepEqual(shadow.jobs, { ...all, go: false });
+  assert.deepEqual(shadow.proposed, {
+    ...all,
+    node: false,
+    rust: false,
+    go: false,
+    lint: false
+  });
+});
+
 test('invalid plans and misspelled job dependencies fail at planning time', () => {
   for (const options of [
     { INPUT_MODE: 'skip' },
     { INPUT_JOBS: '{}' },
     { INPUT_JOBS: '{"check":"unrecognised"}' },
+    { INPUT_EVENTS: '{"typo":["push"]}' },
+    { INPUT_EVENTS: '{"check":"pull_request"}' },
+    { INPUT_EVENTS: '{"check":["pull_request_target"]}' },
+    { INPUT_EVENTS: '{"check":[]}' },
+    { INPUT_JOBS: '{"check":"always"}', INPUT_EVENTS: '{"check":["push"]}' },
     { INPUT_INCLUDE: '{"rust":["**"]}' },
     { INPUT_INCLUDE: '{"typo":["docs/"]}' }
   ]) {
@@ -281,4 +326,33 @@ test('all self-checks can resume when a bot-created promotion leaves draft', () 
     assert.ok(trigger.types.includes('ready_for_review'), name);
     assert.ok(trigger.branches.includes('main'), name);
   }
+});
+
+test('the protected status reports the aggregate even when an unrelated smoke is skipped', () => {
+  assert.equal(ci.jobs.gate.name, 'CI / Gate');
+  assert.equal(ci.jobs.check.with.gate, false);
+  assert.notEqual(ci.jobs.check.name, 'CI');
+  assert.equal(inputs.mode, 'select');
+  const { jobs } = fixture([], ['README.md'], {
+    INPUT_JOBS: inputs.jobs,
+    INPUT_INCLUDE: inputs.include,
+    INPUT_MODE: inputs.mode
+  });
+  const dependencies = Object.fromEntries(
+    Object.entries(jobs).map(([id, run]) => [
+      id,
+      { result: run ? 'success' : 'skipped' }
+    ])
+  );
+  const plan = { result: 'success', outputs: { jobs: JSON.stringify(jobs) } };
+  const gate = () =>
+    spawnSync(process.execPath, ['.github/actions/ci-gate/index.mjs'], {
+      env: {
+        ...process.env,
+        INPUT_NEEDS: JSON.stringify({ plan, ...dependencies })
+      }
+    }).status;
+  assert.equal(gate(), 0);
+  dependencies.check.result = 'skipped';
+  assert.equal(gate(), 1);
 });

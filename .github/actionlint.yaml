@@ -1,0 +1,21 @@
+# actionlint 1.7.12 predates GitHub's pending-run queue (rhysd/actionlint#657).
+# The release contract checks the value and cancellation policy on these paths.
+paths:
+  .github/workflows/_release-please.yml:
+    ignore: &queue
+      - '^unexpected key "queue" for "concurrency" section\. expected one of "cancel-in-progress", "group"$'
+  .github/workflows/_publish-rust-binaries.yml:
+    ignore: *queue
+  .github/workflows/_publish-crates.yml:
+    ignore: *queue
+  .github/workflows/_publish-npm.yml:
+    ignore: *queue
+  .github/workflows/_publish-goreleaser.yml:
+    ignore: *queue
+  .github/workflows/_deploy-forge.yml:
+    ignore: *queue
+  # The same actionlint version expects an @ref on GitHub's $/ reference.
+  # The probe verifies the resolved definition against the workflow tree.
+  .github/workflows/_test-setup-source.yml:
+    ignore:
+      - '^specifying action "\$/\.github/actions/setup-node-pnpm" in invalid format because ref is missing\.'

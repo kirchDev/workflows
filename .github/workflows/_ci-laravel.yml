@@ -130,14 +130,6 @@ jobs:
           extensions: ${{ inputs.extensions }}
           coverage: none
 
-      - name: Cache Composer downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.composer/cache/files
-          key: ${{ runner.os }}-composer-${{ matrix.php }}-${{ matrix.laravel }}-${{ matrix.dependencies }}-${{ hashFiles('composer.json') }}
-          restore-keys: |
-            ${{ runner.os }}-composer-${{ matrix.php }}-${{ matrix.laravel }}-${{ matrix.dependencies }}-
-
       - name: Pin Laravel version
         env:
           PACKAGES: ${{ inputs.illuminate-packages }}
@@ -167,8 +159,20 @@ jobs:
 
           eval "composer require $args --no-update --no-interaction"
 
+      # Hash the manifest after pinning. Every cell writes its own resolution,
+      # but Composer can reuse dist archives from another compatible install.
+      - name: Cache Composer downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/composer-cache/files
+          key: composer-${{ runner.os }}-${{ runner.arch }}-php-${{ matrix.php }}-laravel-${{ matrix.laravel }}-${{ matrix.dependencies }}-${{ hashFiles('composer.json', 'composer.lock') }}
+          restore-keys: |
+            composer-${{ runner.os }}-${{ runner.arch }}-php-${{ matrix.php }}-laravel-${{ matrix.laravel }}-${{ matrix.dependencies }}-
+            composer-${{ runner.os }}-${{ runner.arch }}-php-${{ matrix.php }}-
+
       - name: Install Composer dependencies
         env:
+          COMPOSER_CACHE_DIR: ${{ runner.temp }}/composer-cache
           LOWEST: ${{ matrix.dependencies == 'lowest' }}
         run: |
           if [ "$LOWEST" = "true" ]; then
@@ -224,15 +228,24 @@ jobs:
           extensions: dom, curl, libxml, mbstring, zip, pdo, pdo_pgsql
           coverage: none
 
-      - name: Cache Composer downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.composer/cache/files
-          key: ${{ runner.os }}-composer-pgsql-${{ hashFiles('composer.json') }}
-          restore-keys: |
-            ${{ runner.os }}-composer-pgsql-
+      # PCOV and Pint write separate keys because the heavy and light runners
+      # can differ. The database jobs and Larastan only restore. On a miss,
+      # try the same manifests first, then older downloads for this PHP.
+      - &restore-heavy-downloads
+        name: Restore Composer downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &heavy-downloads
+          path: ${{ runner.temp }}/composer-cache/files
+          key: composer-${{ runner.os }}-${{ runner.arch }}-php-${{ inputs.coverage-php }}-update-${{ hashFiles('composer.json', 'composer.lock') }}-heavy
+          restore-keys: &update-prefixes |
+            composer-${{ runner.os }}-${{ runner.arch }}-php-${{ inputs.coverage-php }}-update-${{ hashFiles('composer.json', 'composer.lock') }}-
+            composer-${{ runner.os }}-${{ runner.arch }}-php-${{ inputs.coverage-php }}-update-
+            composer-${{ runner.os }}-${{ runner.arch }}-php-${{ inputs.coverage-php }}-
 
-      - name: Install Composer dependencies
+      - &install-composer
+        name: Install Composer dependencies
+        env:
+          COMPOSER_CACHE_DIR: ${{ runner.temp }}/composer-cache
         run: composer update --prefer-dist --no-progress
 
       - name: Run Pest
@@ -291,16 +304,8 @@ jobs:
           extensions: dom, curl, libxml, mbstring, zip, pdo, pdo_mysql
           coverage: none
 
-      - name: Cache Composer downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.composer/cache/files
-          key: ${{ runner.os }}-composer-mysql-${{ hashFiles('composer.json') }}
-          restore-keys: |
-            ${{ runner.os }}-composer-mysql-
-
-      - name: Install Composer dependencies
-        run: composer update --prefer-dist --no-progress
+      - *restore-heavy-downloads
+      - *install-composer
 
       - name: Run Pest
         run: composer test
@@ -351,25 +356,17 @@ jobs:
           extensions: dom, curl, libxml, mbstring, zip, pdo, pdo_mysql
           coverage: none
 
-      - name: Cache Composer downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.composer/cache/files
-          key: ${{ runner.os }}-composer-mariadb-${{ hashFiles('composer.json') }}
-          restore-keys: |
-            ${{ runner.os }}-composer-mariadb-
-
-      - name: Install Composer dependencies
-        run: composer update --prefer-dist --no-progress
+      - *restore-heavy-downloads
+      - *install-composer
 
       - name: Run Pest
         run: composer test
 
+  # PCOV installs its own dependencies. Gate judges it and the matrix separately.
   coverage:
     name: Coverage (PCOV)
     runs-on: ${{ inputs.heavy-runner || inputs.runner }}
     timeout-minutes: 15
-    needs: test
     permissions:
       contents: read
       pull-requests: write
@@ -390,14 +387,9 @@ jobs:
 
       - name: Cache Composer downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.composer/cache/files
-          key: ${{ runner.os }}-composer-coverage-${{ hashFiles('composer.json') }}
-          restore-keys: |
-            ${{ runner.os }}-composer-coverage-
+        with: *heavy-downloads
 
-      - name: Install Composer dependencies
-        run: composer update --prefer-dist --no-progress
+      - *install-composer
 
       # Cobertura rather than clover, because that is what the estate's own
       # coverage-report action reads. The `--min` gate fails the run here;
@@ -436,16 +428,14 @@ jobs:
           extensions: ${{ inputs.extensions }}
           coverage: none
 
-      - name: Cache Composer downloads
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/.composer/cache/files
-          key: ${{ runner.os }}-composer-analysis-${{ hashFiles('composer.json') }}
-          restore-keys: |
-            ${{ runner.os }}-composer-analysis-
+      - name: Restore Composer downloads
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: &light-downloads
+          path: ${{ runner.temp }}/composer-cache/files
+          key: composer-${{ runner.os }}-${{ runner.arch }}-php-${{ inputs.coverage-php }}-update-${{ hashFiles('composer.json', 'composer.lock') }}-light
+          restore-keys: *update-prefixes
 
-      - name: Install Composer dependencies
-        run: composer update --prefer-dist --no-progress
+      - *install-composer
 
       # Fails loudly when the script is missing rather than passing on nothing:
       # a green static-analysis check that analysed nothing is worse than none.
@@ -471,8 +461,11 @@ jobs:
           php-version: ${{ inputs.coverage-php }}
           coverage: none
 
-      - name: Install Composer dependencies
-        run: composer update --prefer-dist --no-progress
+      - name: Cache Composer downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with: *light-downloads
+
+      - *install-composer
 
       - name: Pint
         run: vendor/bin/pint --test
@@ -487,12 +480,6 @@ jobs:
   # Adding, renaming or removing a job in this body therefore never touches a
   # branch-protection rule again. Same rule as everywhere else here: what a
   # caller would otherwise have to maintain by hand is a copy, and copies drift.
-  #
-  # `if: always()` is what makes it a check rather than a report. A skipped job
-  # reports nothing at all, and a required check that never reports does not fail
-  # the merge — it blocks it forever. This one always runs and always answers,
-  # which also settles the open question of whether `skipped` satisfies a
-  # required check: nothing here relies on the answer.
   gate:
     name: Gate
     needs:
@@ -516,11 +503,8 @@ jobs:
     runs-on: ${{ inputs.runner }}
     permissions: {}
     steps:
-      # `skipped` PASSES, deliberately. This body skips what the repo has no
-      # script for, and skips everything on a draft pull request — a draft
-      # cannot be merged, and a check a repo never runs is not a check it
-      # failed. `cancelled` and `failure` both fail, so a cancelled run cannot
-      # be mistaken for a green one.
+      # Reject failures and cancellations across all dependencies, then check
+      # by name that every expected job reported and only allowed skips occurred.
       - name: Every job must have succeeded or been skipped
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
@@ -536,3 +520,35 @@ jobs:
                 ;;
             esac
           done
+
+      - name: Check the Laravel jobs
+        env:
+          TEST: ${{ needs.test.result }}
+          POSTGRES: ${{ needs.test-pgsql.result }}
+          MYSQL: ${{ needs.test-mysql.result }}
+          MARIADB: ${{ needs.test-mariadb.result }}
+          COVERAGE: ${{ needs.coverage.result }}
+          ANALYSIS: ${{ needs.static-analysis.result }}
+          LINT: ${{ needs.lint.result }}
+          REQUIRE_MYSQL: ${{ inputs.mysql }}
+          REQUIRE_MARIADB: ${{ inputs.mariadb }}
+          REQUIRE_ANALYSIS: ${{ inputs.static-analysis-script != '' }}
+        run: |
+          set -euo pipefail
+          check_job() {
+            local job=$1 result=$2 required=$3
+            case "$result:$required" in
+              success:true | success:false | skipped:false) ;;
+              *)
+                echo "::error::$job was ${result:-missing} (required: ${required:-unknown})."
+                exit 1
+                ;;
+            esac
+          }
+          check_job test "$TEST" true
+          check_job test-pgsql "$POSTGRES" true
+          check_job test-mysql "$MYSQL" "$REQUIRE_MYSQL"
+          check_job test-mariadb "$MARIADB" "$REQUIRE_MARIADB"
+          check_job coverage "$COVERAGE" true
+          check_job static-analysis "$ANALYSIS" "$REQUIRE_ANALYSIS"
+          check_job lint "$LINT" true

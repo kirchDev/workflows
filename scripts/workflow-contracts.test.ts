@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   mkdtempSync,
   mkdirSync,
@@ -8,7 +9,7 @@ import {
   rmSync,
   writeFileSync
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
@@ -656,15 +657,81 @@ test('optional aggregate gates remain on by default and reject failed or cancell
         env: {
           ...process.env,
           RESULT: result,
-          RESULTS: `success ${result}`,
+          RESULTS: name === 'rust' ? `success ${result}` : result,
           TEST_SHARDS: ''
         },
         encoding: 'utf8'
       });
       assert.equal(
         run.status,
-        ['success', 'skipped'].includes(result) ? 0 : 1,
+        result === 'success' || (name === 'rust' && result === 'skipped')
+          ? 0
+          : 1,
         run.stderr
+      );
+    }
+  }
+});
+
+test('a single required job must succeed even if GitHub reports a skip or no result', () => {
+  for (const [file, dependency, draft] of [
+    ['_ci-go', 'go', true],
+    ['_ci-gradle', 'check', true],
+    ['_ci-tofu', 'tofu', false],
+    ['_ci-e2e', 'e2e', false],
+    ['_coverage', 'report', false],
+    ['_codeql', 'analyze', true],
+    ['_ci-check', 'check', true]
+  ] as const) {
+    const { gate } = parse(
+      readFileSync('.github/workflows/' + file + '.yml', 'utf8')
+    ).jobs;
+    const step = gate.steps.find(
+      (s: { env?: Record<string, string> }) => s.env?.RESULTS || s.env?.RESULT
+    );
+    assert.ok(step, file);
+    assert.ok(
+      Object.values(step.env).includes(
+        '${{ needs.' + dependency + '.result }}'
+      ),
+      file
+    );
+    for (const result of [
+      'success',
+      'failure',
+      'cancelled',
+      'skipped',
+      '',
+      'unknown'
+    ]) {
+      const context = {
+        github: {
+          event_name: 'pull_request',
+          event: { pull_request: { draft: false } }
+        },
+        inputs: { gate: true },
+        needs: { [dependency]: { result } },
+        'cancelled()': false
+      };
+      assert.equal(evaluate(gate.if, context), true, file + ' ' + result);
+      assert.equal(
+        evaluate(gate.if, { ...context, 'cancelled()': true }),
+        false,
+        file
+      );
+      context.github.event.pull_request.draft = true;
+      assert.equal(evaluate(gate.if, context), !draft, file);
+      const run = spawnSync('bash', ['-c', step.run], {
+        env: {
+          RESULTS: result,
+          RESULT: result,
+          GITHUB_EVENT_NAME: 'pull_request'
+        }
+      });
+      assert.equal(
+        run.status,
+        result === 'success' ? 0 : 1,
+        file + ' ' + result
       );
     }
   }
@@ -1036,10 +1103,10 @@ test('push, ready pull requests and merge groups run CI while draft pull request
       runs,
       `check on ${event} (${JSON.stringify(pullRequest)})`
     );
-    // The gate judges whatever the check did: a failing check still reaches
-    // it — and its script fails on `failure` — while a skipped one skips it.
-    const checkResults = runs ? ['success', 'failure'] : ['skipped'];
-    if (event === 'merge_group') checkResults.push('skipped');
+    // A non-draft gate must inspect even a skipped dependency.
+    const checkResults = runs
+      ? ['success', 'failure', 'skipped', 'cancelled']
+      : ['skipped'];
     for (const checkResult of checkResults) {
       assert.equal(
         evaluate(gate, {
@@ -1457,7 +1524,7 @@ test("a release deletes only the released PR's own branch, never by prefix", () 
 // sees once the pull request's merge commit is checked out: HEAD^1 is the base
 // branch, HEAD the change. `null` in `head` deletes the file.
 type Tree = Record<string, string | null>;
-function ownedFiles(
+async function ownedFiles(
   base: Tree,
   head: Tree,
   labels: string[] = [],
@@ -1495,7 +1562,7 @@ function ownedFiles(
     write(head);
     const group = options.event === 'merge_group';
     const output = join(root, 'output');
-    const run = spawnSync(
+    const run = spawn(
       'bash',
       [
         '-c',
@@ -1518,10 +1585,15 @@ function ownedFiles(
           DIFF_BASE: options.event ? (group ? policy : immediate) : '',
           POLICY_BASE: options.event ? policy : ''
         },
-        encoding: 'utf8'
+        stdio: ['ignore', 'pipe', 'pipe']
       }
     );
-    return { status: run.status, log: run.stdout + run.stderr };
+    const [[status], stdout, stderr] = await Promise.all([
+      once(run, 'close'),
+      run.stdout.toArray(),
+      run.stderr.toArray()
+    ]);
+    return { status, log: Buffer.concat([...stdout, ...stderr]).toString() };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1547,7 +1619,41 @@ const RELEASE_CONFIG = JSON.stringify({
   }
 });
 
-test('release ownership holds over the full merge group while a stack layer uses its immediate base', () => {
+// Each fixture owns a temporary repository. Let the independent guard processes
+// overlap while still reporting failures against the precise file and case.
+function checkOwnershipCases(
+  name: string,
+  base: Tree,
+  cases: [Tree, boolean][]
+) {
+  test(
+    name,
+    { concurrency: Math.min(availableParallelism(), 6) },
+    async (t) => {
+      await Promise.all(
+        cases.map(([change, owned], i) => {
+          const [path] = Object.keys(change);
+          return t.test(
+            `${i + 1} ${path} (${owned ? 'protected' : 'editable'})`,
+            async () => {
+              const run = await ownedFiles(base, change);
+              assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
+              if (owned)
+                assert.ok(
+                  run.log.includes(`::error file=${path}::`),
+                  `${path}: ${run.log}`
+                );
+              else
+                assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
+            }
+          );
+        })
+      );
+    }
+  );
+}
+
+test('release ownership holds over the full merge group while a stack layer uses its immediate base', async () => {
   const base = {
     'release-please-config.json': RELEASE_CONFIG,
     'CHANGELOG.md': 'Released\n',
@@ -1557,18 +1663,22 @@ test('release ownership holds over the full merge group while a stack layer uses
   const middleWithoutPolicy = { ...middle, 'release-please-config.json': null };
   const layer = { 'package.json': '{"version":"2.0.0"}' };
   assert.equal(
-    ownedFiles(base, { 'index.js': '' }, [], { middle, event: 'pull_request' })
-      .status,
+    (
+      await ownedFiles(base, { 'index.js': '' }, [], {
+        middle,
+        event: 'pull_request'
+      })
+    ).status,
     0
   );
-  const stack = ownedFiles(base, layer, [], {
+  const stack = await ownedFiles(base, layer, [], {
     middle: middleWithoutPolicy,
     event: 'pull_request'
   });
   assert.equal(stack.status, 1, stack.log);
   assert.match(stack.log, /package\.json/);
   assert.doesNotMatch(stack.log, /CHANGELOG\.md/);
-  const group = ownedFiles(base, layer, ['release-please: override'], {
+  const group = await ownedFiles(base, layer, ['release-please: override'], {
     middle,
     event: 'merge_group'
   });
@@ -1675,8 +1785,8 @@ const RELEASE_BASE: Tree = {
   'tools/e/x.toml': 'version = "1.0.0"\ntitle = "e"\n'
 };
 
-test('a repo without a release-please config passes whatever it changes', () => {
-  const run = ownedFiles(
+test('a repo without a release-please config passes whatever it changes', async () => {
+  const run = await ownedFiles(
     { 'CHANGELOG.md': '# Changelog\n', 'package.json': '{"version": "1.0.0"}' },
     { 'CHANGELOG.md': '# Edited\n', 'package.json': '{"version": "2.0.0"}' }
   );
@@ -1684,8 +1794,8 @@ test('a repo without a release-please config passes whatever it changes', () => 
   assert.doesNotMatch(run.log, /::error/);
 });
 
-test('bumpthis protects the default changelog from the base configuration', () => {
-  const run = ownedFiles(
+test('bumpthis protects the default changelog from the base configuration', async () => {
+  const run = await ownedFiles(
     { 'bumpthis.json': '{}', 'CHANGELOG.md': '# Changelog\n' },
     { 'bumpthis.json': null, 'CHANGELOG.md': '# Edited\n' }
   );
@@ -1693,7 +1803,7 @@ test('bumpthis protects the default changelog from the base configuration', () =
   assert.match(run.log, /::error file=CHANGELOG\.md::/);
 });
 
-test('bumpthis derives custom and component-default changelogs in every format', () => {
+test('bumpthis derives custom and component-default changelogs in every format', async () => {
   const configs = {
     'bumpthis.toml':
       '[components.web]\npath = "apps/web"\n[components.cli]\n[changelog-files]\nweb = "docs/WEB.md"\n',
@@ -1703,7 +1813,7 @@ test('bumpthis derives custom and component-default changelogs in every format',
       '{"components":{"web":{"path":"apps/web"},"cli":{}},"changelog-files":{"web":"docs/WEB.md"}}'
   };
   for (const [file, config] of Object.entries(configs)) {
-    const run = ownedFiles(
+    const run = await ownedFiles(
       {
         [file]: config,
         'apps/web/CHANGELOG.md': '# Unused\n',
@@ -1723,27 +1833,27 @@ test('bumpthis derives custom and component-default changelogs in every format',
   }
 });
 
-test('bumpthis protects the selected version field and allows dependency edits', () => {
+test('bumpthis protects the selected version field and allows dependency edits', async () => {
   const base = {
     'bumpthis.json':
       '{"version-files":[{"path":"package.json","updater":"json","key":"$.version"}]}',
     'package.json': '{"version":"1.0.0","dependencies":{"lib":"^1"}}',
     'package-lock.json': '{"version":"1.0.0"}'
   };
-  const version = ownedFiles(base, {
+  const version = await ownedFiles(base, {
     'package.json': '{"version":"2.0.0","dependencies":{"lib":"^1"}}'
   });
   assert.equal(version.status, 1, version.log);
   assert.match(version.log, /::error file=package\.json::/);
 
-  const dependency = ownedFiles(base, {
+  const dependency = await ownedFiles(base, {
     'package.json': '{"version":"1.0.0","dependencies":{"lib":"^2"}}',
     'package-lock.json': '{"version":"2.0.0"}'
   });
   assert.equal(dependency.status, 0, dependency.log);
 });
 
-test('bumpthis protects the manifests it discovers without a config entry', () => {
+test('bumpthis protects the manifests it discovers without a config entry', async () => {
   const lock = (own: string, lib: string) =>
     `version = 4\n\n[[package]]\nname = "crate"\nversion = "${own}"\n\n[[package]]\nname = "lib"\nversion = "${lib}"\n`;
   const crate = (version: string, lib: string) =>
@@ -1763,11 +1873,11 @@ test('bumpthis protects the manifests it discovers without a config entry', () =
       [`${root}Cargo.toml`, crate('2.0.0', '1')],
       [`${root}package.json`, '{"version":"2.0.0","dependencies":{"a":"^1"}}']
     ] as const) {
-      const rejected = ownedFiles(base, { [file]: text });
+      const rejected = await ownedFiles(base, { [file]: text });
       assert.equal(rejected.status, 1, rejected.log);
       assert.ok(rejected.log.includes(`::error file=${file}::`), rejected.log);
     }
-    const dependencies = ownedFiles(base, {
+    const dependencies = await ownedFiles(base, {
       'Cargo.lock': lock('1.0.0', '1.1.0'),
       [`${root}Cargo.toml`]: crate('1.0.0', '1.1'),
       [`${root}package.json`]: '{"version":"1.0.0","dependencies":{"a":"^2"}}'
@@ -1776,7 +1886,7 @@ test('bumpthis protects the manifests it discovers without a config entry', () =
   }
 });
 
-test('bumpthis guards declared version markers with the existing override label', () => {
+test('bumpthis guards declared version markers with the existing override label', async () => {
   const base = {
     'bumpthis.toml':
       '[version-markers]\n"example.js" = ["// release version"]\n',
@@ -1787,22 +1897,22 @@ test('bumpthis guards declared version markers with the existing override label'
     'example.js':
       'const version = "2.0.0"; // release version\nlet name = "a";\n'
   };
-  const rejected = ownedFiles(base, change);
+  const rejected = await ownedFiles(base, change);
   assert.equal(rejected.status, 1, rejected.log);
   assert.match(rejected.log, /::error file=example\.js::/);
 
-  const allowed = ownedFiles(base, change, ['release-please: override']);
+  const allowed = await ownedFiles(base, change, ['release-please: override']);
   assert.equal(allowed.status, 0, allowed.log);
   assert.match(allowed.log, /::warning file=example\.js::/);
 
-  const unrelated = ownedFiles(base, {
+  const unrelated = await ownedFiles(base, {
     'example.js':
       'const version = "1.0.0"; // release version\nlet name = "b";\n'
   });
   assert.equal(unrelated.status, 0, unrelated.log);
 });
 
-test('bumpthis follows a filter to one array entry and allows the others to change', () => {
+test('bumpthis follows a filter to one array entry and allows the others to change', async () => {
   const lock = (own: string, lib: string) =>
     `version = 4\n\n[[package]]\nname = "app"\nversion = "${own}"\n\n[[package]]\nname = "lib"\nversion = "${lib}"\n`;
   for (const key of [
@@ -1815,19 +1925,19 @@ test('bumpthis follows a filter to one array entry and allows the others to chan
       }),
       'src/Cargo.lock': lock('1.0.0', '1.0.0')
     };
-    const version = ownedFiles(base, {
+    const version = await ownedFiles(base, {
       'src/Cargo.lock': lock('2.0.0', '1.0.0')
     });
     assert.equal(version.status, 1, version.log);
     assert.match(version.log, /::error file=src\/Cargo\.lock::/);
 
-    const dependency = ownedFiles(base, {
+    const dependency = await ownedFiles(base, {
       'src/Cargo.lock': lock('1.0.0', '1.1.0')
     });
     assert.equal(dependency.status, 0, dependency.log);
 
     // A second entry of that name leaves nothing to select, so the file counts whole.
-    const ambiguous = ownedFiles(
+    const ambiguous = await ownedFiles(
       {
         ...base,
         'src/Cargo.lock': `${lock('1.0.0', '1.0.0')}\n[[package]]\nname = "app"\nversion = "0.1.0"\n`
@@ -1838,12 +1948,12 @@ test('bumpthis follows a filter to one array entry and allows the others to chan
   }
 });
 
-test('bumpthis protects the whole file when the version selector cannot be followed', () => {
+test('bumpthis protects the whole file when the version selector cannot be followed', async () => {
   for (const key of ['$.missing', '$.packages[?@.name == "app"].version']) {
     const config = JSON.stringify({
       'version-files': [{ path: 'package.json', updater: 'json', key }]
     });
-    const run = ownedFiles(
+    const run = await ownedFiles(
       { 'bumpthis.json': config, 'package.json': '{"name":"app"}' },
       { 'package.json': '{"name":"renamed"}' }
     );
@@ -1852,19 +1962,19 @@ test('bumpthis protects the whole file when the version selector cannot be follo
   }
 });
 
-test('bumpthis rejects malformed or multiple native configs even with the override', () => {
+test('bumpthis rejects malformed or multiple native configs even with the override', async () => {
   for (const [file, invalid] of [
     ['bumpthis.toml', 'draft = invalid'],
     ['bumpthis.yaml', 'version-files: ['],
     ['bumpthis.json', '{"version-files":{}}']
   ]) {
-    const run = ownedFiles({ [file]: invalid }, { [file]: null }, [
+    const run = await ownedFiles({ [file]: invalid }, { [file]: null }, [
       'release-please: override'
     ]);
     assert.equal(run.status, 1, run.log);
     assert.ok(run.log.includes(`::error file=${file}::`), run.log);
   }
-  const multiple = ownedFiles(
+  const multiple = await ownedFiles(
     { 'bumpthis.toml': 'draft = true', 'bumpthis.yaml': '{}' },
     { 'bumpthis.toml': null }
   );
@@ -1872,8 +1982,8 @@ test('bumpthis rejects malformed or multiple native configs even with the overri
   assert.match(multiple.log, /::error.*bumpthis\.toml.*bumpthis\.yaml/);
 });
 
-test('the base bumpthis config takes precedence over release-please during migration', () => {
-  const run = ownedFiles(
+test('the base bumpthis config takes precedence over release-please during migration', async () => {
+  const run = await ownedFiles(
     {
       ...RELEASE_BASE,
       'bumpthis.json': '{"changelog-files":{".":"NEWS.md"}}',
@@ -1894,8 +2004,10 @@ test('the base bumpthis config takes precedence over release-please during migra
   );
 });
 
-test('the owned files are derived from the release-please config and manifest', () => {
-  for (const [change, owned] of [
+checkOwnershipCases(
+  'the owned files are derived from the release-please config and manifest',
+  RELEASE_BASE,
+  [
     [{ '.release-please-manifest.json': '{".": "1.1.0"}\n' }, true],
     [{ 'CHANGELOG.md': '# Changelog\n\n## 1.1.0\n' }, true],
     [{ 'crates/x/HISTORY.md': '# History\n\n## 1.1.0\n' }, true],
@@ -1933,7 +2045,9 @@ test('the owned files are derived from the release-please config and manifest', 
     [{ 'tools/y/version.txt': '1.1.0\n' }, true],
     [{ 'lib/p/composer.json': '{"name": "p/p", "version": "1.1.0"}\n' }, true],
     [
-      { 'lib/p/composer.json': '{"name": "p/renamed", "version": "1.0.0"}\n' },
+      {
+        'lib/p/composer.json': '{"name": "p/renamed", "version": "1.0.0"}\n'
+      },
       false
     ],
     [
@@ -1961,18 +2075,8 @@ test('the owned files are derived from the release-please config and manifest', 
       false
     ],
     [{ 'tools/e/x.toml': 'version = "1.0.0"\ntitle = "f"\n' }, true]
-  ] as [Tree, boolean][]) {
-    const [path] = Object.keys(change);
-    const run = ownedFiles(RELEASE_BASE, change);
-    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
-    if (owned)
-      assert.ok(
-        run.log.includes(`::error file=${path}::`),
-        `${path}: ${run.log}`
-      );
-    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
-  }
-});
+  ]
+);
 
 // One package per strategy whose version files go beyond a manifest field.
 // Every file carries a dependency beside the version, so a fixture can bump
@@ -2048,8 +2152,10 @@ const STRATEGY_BASE: Tree = {
   'rust/r/b/Cargo.toml': '[package]\nname = "b"\nversion = "1.0.0"\n'
 };
 
-test('the version files each strategy writes are owned, and only their version', () => {
-  for (const [change, owned] of [
+checkOwnershipCases(
+  'the version files each strategy writes are owned, and only their version',
+  STRATEGY_BASE,
+  [
     // go: the configured version-file's `const Version`
     [
       {
@@ -2192,11 +2298,15 @@ test('the version files each strategy writes are owned, and only their version',
       false
     ],
     [
-      { 'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.1.0', b: '1.0.0' }, '1.0.0') },
+      {
+        'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.1.0', b: '1.0.0' }, '1.0.0')
+      },
       true
     ],
     [
-      { 'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.0.0', b: '1.0.0' }, '1.1.0') },
+      {
+        'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.0.0', b: '1.0.0' }, '1.1.0')
+      },
       false
     ],
     // rust single crate: its own Cargo.lock entry
@@ -2216,28 +2326,18 @@ test('the version files each strategy writes are owned, and only their version',
       { 'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.0.0', '1.0.0', '1.1.0') },
       true
     ]
-  ] as [Tree, boolean][]) {
-    const [path] = Object.keys(change);
-    const run = ownedFiles(STRATEGY_BASE, change);
-    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
-    if (owned)
-      assert.ok(
-        run.log.includes(`::error file=${path}::`),
-        `${path}: ${run.log}`
-      );
-    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
-  }
-});
+  ]
+);
 
-test('the Cargo version compares as the parsed TOML value, not as the line', () => {
-  const spaced = ownedFiles(RELEASE_BASE, {
+test('the Cargo version compares as the parsed TOML value, not as the line', async () => {
+  const spaced = await ownedFiles(RELEASE_BASE, {
     'crates/x/Cargo.toml':
       '[package]\nname = "x"\nversion   =   "1.0.0" # spacing only\n\n[dependencies]\nserde = "1.0.0"\n'
   });
   assert.equal(spaced.status, 0, spaced.log);
   assert.doesNotMatch(spaced.log, /::error/);
 
-  const quoted = ownedFiles(STRATEGY_BASE, {
+  const quoted = await ownedFiles(STRATEGY_BASE, {
     'rust/s/Cargo.toml':
       '[package]\nname = "s"\n"version" = "1.1.0"\n\n[dependencies]\nserde = "1.0.0"\n'
   });
@@ -2247,7 +2347,7 @@ test('the Cargo version compares as the parsed TOML value, not as the line', () 
     quoted.log
   );
 
-  const dependency = ownedFiles(STRATEGY_BASE, {
+  const dependency = await ownedFiles(STRATEGY_BASE, {
     'rust/s/Cargo.toml':
       '[package]\nname = "s"\n"version" = "1.0.0"\n\n[dependencies]\nserde = "1.1.0"\n'
   });
@@ -2348,8 +2448,10 @@ const OTHER_BASE: Tree = {
   'php/y/A/VERSION': '1.0.0\n'
 };
 
-test("every other strategy's version files are owned, and only their version", () => {
-  for (const [change, owned] of [
+checkOwnershipCases(
+  "every other strategy's version files are owned, and only their version",
+  OTHER_BASE,
+  [
     // helm: Chart.yaml's top-level version, not its description or a dependency's
     [{ 'helm/c/Chart.yaml': HELM_CHART('1.1.0', 'A chart', '1.0.0') }, true],
     [{ 'helm/c/Chart.yaml': HELM_CHART('1.0.0', 'The chart', '1.0.0') }, false],
@@ -2645,27 +2747,17 @@ test("every other strategy's version files are owned, and only their version", (
       },
       false
     ]
-  ] as [Tree, boolean][]) {
-    const [path] = Object.keys(change);
-    const run = ownedFiles(OTHER_BASE, change);
-    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
-    if (owned)
-      assert.ok(
-        run.log.includes(`::error file=${path}::`),
-        `${path}: ${run.log}`
-      );
-    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
-  }
-});
+  ]
+);
 
-test('adding a missing owned file passes, deleting an existing one fails', () => {
+test('adding a missing owned file passes, deleting an existing one fails', async () => {
   const { 'CHANGELOG.md': _, ...withoutChangelog } = RELEASE_BASE;
-  const added = ownedFiles(withoutChangelog, {
+  const added = await ownedFiles(withoutChangelog, {
     'CHANGELOG.md': '# Changelog\n'
   });
   assert.equal(added.status, 0, added.log);
 
-  const onboarded = ownedFiles(
+  const onboarded = await ownedFiles(
     { 'package.json': '{"version": "0.0.0"}\n' },
     {
       'release-please-config.json': RELEASE_CONFIG,
@@ -2680,15 +2772,15 @@ test('adding a missing owned file passes, deleting an existing one fails', () =>
     'CHANGELOG.md',
     'tools/y/version.txt'
   ]) {
-    const deleted = ownedFiles(RELEASE_BASE, { [path]: null });
+    const deleted = await ownedFiles(RELEASE_BASE, { [path]: null });
     assert.equal(deleted.status, 1, `${path}: ${deleted.log}`);
     assert.ok(deleted.log.includes(`::error file=${path}::`), deleted.log);
     assert.match(deleted.log, /deleted/u);
   }
 });
 
-test("the base branch's config decides, so a pull request cannot drop its own check", () => {
-  const run = ownedFiles(RELEASE_BASE, {
+test("the base branch's config decides, so a pull request cannot drop its own check", async () => {
+  const run = await ownedFiles(RELEASE_BASE, {
     'release-please-config.json': null,
     'CHANGELOG.md': '# Edited\n'
   });
@@ -2696,12 +2788,12 @@ test("the base branch's config decides, so a pull request cannot drop its own ch
   assert.ok(run.log.includes('::error file=CHANGELOG.md::'), run.log);
 });
 
-test('the failure names the file and why release-please owns it; the label overrides it visibly', () => {
+test('the failure names the file and why release-please owns it; the label overrides it visibly', async () => {
   const change = {
     'CHANGELOG.md': '# Edited\n',
     'package.json': '{"name": "a", "version": "9.9.9", "dependencies": {}}\n'
   };
-  const refused = ownedFiles(RELEASE_BASE, change);
+  const refused = await ownedFiles(RELEASE_BASE, change);
   assert.equal(refused.status, 1, refused.log);
   const lines = refused.log.split('\n');
   const changelog = lines.find((line) =>
@@ -2723,7 +2815,7 @@ test('the failure names the file and why release-please owns it; the label overr
     );
   }
 
-  const overridden = ownedFiles(RELEASE_BASE, change, [
+  const overridden = await ownedFiles(RELEASE_BASE, change, [
     'feature',
     'release-please: override'
   ]);
@@ -2738,7 +2830,7 @@ test('the failure names the file and why release-please owns it; the label overr
     overridden.log
   );
 
-  const unrelated = ownedFiles(RELEASE_BASE, change, ['override']);
+  const unrelated = await ownedFiles(RELEASE_BASE, change, ['override']);
   assert.equal(unrelated.status, 1, unrelated.log);
 });
 
@@ -3087,54 +3179,208 @@ test('each target is one archive of the executable, and SHA256SUMS covers every 
   }
 });
 
-test('the checksum file is uploaded last, and a release that has it is never replaced', () => {
+test('release builds are independent and only the verified publisher has write access', () => {
+  const { jobs, concurrency } = parse(
+    readFileSync('.github/workflows/' + PUBLISH_RUST, 'utf8')
+  );
+  assert.equal(concurrency['cancel-in-progress'], false);
+  assert.match(concurrency.group, /tag-name/);
+  assert.equal(jobs.build.needs, 'source');
+  assert.equal(jobs.build.strategy['fail-fast'], false);
+  assert.equal(
+    jobs.build.strategy.matrix.target,
+    '${{ fromJSON(inputs.targets) }}'
+  );
+  assert.equal(jobs.source.permissions.contents, 'read');
+  assert.equal(jobs.build.permissions.contents, 'read');
+  assert.equal(jobs.binaries.permissions.contents, 'write');
+  assert.equal(jobs.binaries.name, 'Build and upload release binaries');
+  assert.deepEqual(jobs.binaries.needs, ['source', 'build']);
+  assert.equal(
+    jobs.build.steps[0].with.ref,
+    '${{ needs.source.outputs.revision }}'
+  );
+  assert.equal(jobs.build.steps[0].with['persist-credentials'], false);
+  assert.match(jobs.build.steps.at(-1).with.name, /github.run_attempt/);
+  assert.equal(jobs.binaries.steps[0].with['merge-multiple'], false);
+  assert.equal(
+    jobs.binaries.steps.some((step: { uses?: string }) =>
+      step.uses?.startsWith('actions/checkout@')
+    ),
+    false
+  );
+  assert.doesNotMatch(
+    script('Upload to the release', PUBLISH_RUST),
+    /--clobber/
+  );
+});
+
+test('release assembly requires one complete matching archive per platform in this attempt', () => {
+  const root = mkdtempSync(join(tmpdir(), 'release-matrix-'));
+  const targets = ['aarch64-unknown-linux-musl', 'x86_64-unknown-linux-musl'];
+  const prefix = 'rust-release-123-2-' + 'a'.repeat(40) + '-';
+  const dist = join(root, 'dist');
+  const assemble = (requested = targets) =>
+    publishRustRun('Verify the full release matrix', root, {
+      BINARY: 'tool',
+      TARGETS: requested.join(' '),
+      PREFIX: prefix,
+      RUNNER_TEMP: root,
+      DIST: dist
+    });
+  const put = (target: string, attempt = prefix) => {
+    const dir = join(root, 'archives', attempt + target);
+    mkdirSync(dir, { recursive: true });
+    const file = 'tool-' + target + '.tar.gz';
+    writeFileSync(join(dir, file), target);
+    const sum = spawnSync('sha256sum', [file], { cwd: dir, encoding: 'utf8' });
+    assert.equal(sum.status, 0);
+    writeFileSync(join(dir, 'SHA256SUMS'), sum.stdout);
+    return join(dir, file);
+  };
+  try {
+    put(targets[0]);
+    put(targets[1], prefix.replace('-2-', '-1-'));
+    assert.notEqual(assemble().status, 0);
+    rmSync(dist, { recursive: true });
+    put(targets[0]);
+    writeFileSync(put(targets[1]), 'different');
+    assert.notEqual(assemble().status, 0);
+    rmSync(dist, { recursive: true });
+    for (const target of targets) put(target);
+    const result = assemble();
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(readdirSync(dist).sort(), [
+      'SHA256SUMS',
+      ...targets.map((t) => 'tool-' + t + '.tar.gz')
+    ]);
+    assert.equal(
+      spawnSync('sha256sum', ['--check', 'SHA256SUMS'], { cwd: dist }).status,
+      0
+    );
+    rmSync(dist, { recursive: true });
+    rmSync(join(root, 'archives'), { recursive: true });
+    put(targets[0]);
+    const dir = join(root, 'archives', prefix + targets[0]);
+    for (const file of readdirSync(dir)) {
+      writeFileSync(
+        join(root, 'archives', file),
+        readFileSync(join(dir, file))
+      );
+    }
+    rmSync(dir, { recursive: true });
+    const single = assemble([targets[0]]);
+    assert.equal(single.status, 0, single.stderr);
+    assert.deepEqual(readdirSync(dist).sort(), [
+      'SHA256SUMS',
+      'tool-' + targets[0] + '.tar.gz'
+    ]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('the publisher resumes a partial release, verifies every byte and writes checksums last', () => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-publish-rust-upload-'));
   const bin = join(root, 'bin');
   const dist = join(root, 'dist');
+  const remote = join(root, 'remote');
+  const files = ['t-a.tar.gz', 't-b.tar.gz', 'SHA256SUMS'];
   mkdirSync(bin);
   mkdirSync(dist);
-  for (const file of ['t-a.tar.gz', 't-b.tar.gz', 'SHA256SUMS'])
-    writeFileSync(join(dist, file), file);
+  for (const file of files) writeFileSync(join(dist, file), file);
   writeFileSync(
     join(bin, 'gh'),
-    [
-      '#!/usr/bin/env bash',
-      'echo "$*" >> "$FAKE/calls"',
-      'case "$1 $2" in',
-      '"release view") printf "%s\\n" $(cat "$FAKE/assets") ;;',
-      '"release upload") ;;',
-      '*) echo "unexpected gh call: $*" >&2; exit 2 ;;',
-      'esac',
-      ''
-    ].join('\n'),
+    `#!/usr/bin/env bash
+set -eu
+if [[ "$1" == api ]]; then
+  [[ "$2" == repos/o/r/commits/refs%2Ftags%2Fv1.2.3 ]]
+  echo "$TAG_SHA"
+  exit
+fi
+[[ "$1" == release && "$3" == v1.2.3 && "$4" == --repo && "$5" == o/r ]]
+operation="$2"
+shift 5
+case "$operation" in
+  view) ls -1 "$REMOTE" ;;
+  download)
+    [[ "$1" == --pattern && "$3" == --dir ]]
+    cp "$REMOTE/$2" "$4/"
+    ;;
+  upload)
+    for path in "$@"; do
+      file=$(basename "$path")
+      [[ ! -e "$REMOTE/$file" ]]
+      echo "$file" >> "$CALLS"
+      cp "$path" "$REMOTE/"
+      if [[ "$MODE" == corrupt ]]; then echo wrong >> "$REMOTE/$file"; fi
+      if [[ "$MODE" == interrupt ]]; then exit 8; fi
+    done
+    ;;
+  *) exit 2 ;;
+esac
+`,
     { mode: 0o755 }
   );
-  const upload = (assets: string) => {
-    writeFileSync(join(root, 'assets'), assets);
-    writeFileSync(join(root, 'calls'), '');
+  const upload = (mode = '') => {
+    const calls = join(root, 'calls');
+    writeFileSync(calls, '');
     const run = publishRustRun('Upload to the release', root, {
-      PATH: `${bin}:${process.env.PATH}`,
-      FAKE: root,
-      TAG_NAME: 'v1.2.3',
+      PATH: bin + ':' + process.env.PATH,
+      REMOTE: remote,
+      CALLS: calls,
       DIST: dist,
-      GITHUB_REPOSITORY: 'o/r'
+      TAG_NAME: 'v1.2.3',
+      GITHUB_REPOSITORY: 'o/r',
+      REVISION: 'a'.repeat(40),
+      TAG_SHA: (mode === 'moved' ? 'b' : 'a').repeat(40),
+      MODE: mode,
+      TMPDIR: root
     });
-    return { run, calls: readFileSync(join(root, 'calls'), 'utf8').trim() };
+    return {
+      ...run,
+      uploads: readFileSync(calls, 'utf8').trim().split('\n').filter(Boolean)
+    };
+  };
+  const reset = (assets: string[]) => {
+    rmSync(remote, { recursive: true, force: true });
+    mkdirSync(remote);
+    for (const file of assets) writeFileSync(join(remote, file), file);
   };
   try {
-    for (const partial of ['', 't-a.tar.gz']) {
-      const { run, calls } = upload(partial);
-      assert.equal(run.status, 0, run.stdout + run.stderr);
-      assert.deepEqual(calls.split('\n'), [
-        'release view v1.2.3 --repo o/r --json assets --jq .assets[].name',
-        `release upload v1.2.3 --repo o/r --clobber ${dist}/t-a.tar.gz ${dist}/t-b.tar.gz`,
-        `release upload v1.2.3 --repo o/r ${dist}/SHA256SUMS`
-      ]);
+    reset([]);
+    const fresh = upload();
+    assert.equal(fresh.status, 0, fresh.stderr);
+    assert.deepEqual(fresh.uploads, files);
+    const replay = upload();
+    assert.equal(replay.status, 0, replay.stderr);
+    assert.deepEqual(replay.uploads, []);
+    reset([]);
+    assert.equal(upload('interrupt').status, 8);
+    const resume = upload();
+    assert.equal(resume.status, 0, resume.stderr);
+    assert.deepEqual(resume.uploads, files.slice(1));
+    for (const file of files) {
+      reset([file]);
+      writeFileSync(join(remote, file), 'changed');
+      const mismatch = upload();
+      assert.notEqual(mismatch.status, 0);
+      assert.deepEqual(mismatch.uploads, []);
     }
-    const { run, calls } = upload('t-a.tar.gz SHA256SUMS');
-    assert.equal(run.status, 1);
-    assert.match(run.stdout, /already carries SHA256SUMS/);
-    assert.equal(calls.split('\n').length, 1);
+    reset(files);
+    writeFileSync(join(remote, 'SHA256SUMS'), 'changed');
+    assert.notEqual(upload().status, 0);
+    reset(['SHA256SUMS']);
+    const incomplete = upload();
+    assert.notEqual(incomplete.status, 0);
+    assert.deepEqual(incomplete.uploads, []);
+    reset([]);
+    const moved = upload('moved');
+    assert.notEqual(moved.status, 0);
+    assert.deepEqual(moved.uploads, []);
+    const broken = upload('corrupt');
+    assert.notEqual(broken.status, 0);
+    assert.deepEqual(broken.uploads, files.slice(0, 2));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -3223,12 +3469,13 @@ test('npm publishes the packed archive once with the selected credentials', () =
       (step: { name: string }) => step.name === 'Pack'
     );
     assert.equal(steps[pack - 1].name, 'Compute prerelease version');
-    const install = steps[pack + 1];
+    assert.equal(steps[pack + 1].name, 'Check npm publication');
+    const install = steps[pack + 2];
     assert.match(install.uses, /^kirchDev\/bumpthis@[a-f0-9]{40}$/);
     assert.match(install.with.version, /^bumpthis-v\d+\.\d+\.\d+$/);
     assert.equal(install.with.command, '--version');
-    assert.equal(steps[pack + 2].name, 'Publish');
-    assert.deepEqual(steps[pack + 2].env, {
+    assert.equal(steps[pack + 3].name, 'Publish');
+    assert.deepEqual(steps[pack + 3].env, {
       NODE_AUTH_TOKEN: '${{ secrets.NPM_TOKEN }}',
       PUBLISH_TAG:
         "${{ inputs.prerelease && steps.version.outputs.tag || 'latest' }}"

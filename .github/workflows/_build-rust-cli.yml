@@ -84,7 +84,14 @@ jobs:
           echo "revision=$REVISION" >> "$GITHUB_OUTPUT"
       - name: Install musl
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y musl-tools
+        shell: bash
+        run: |
+          # Reuse the runner's signed package indexes. Refresh once when the
+          # image has no index or the mirror no longer carries that version.
+          if ! sudo apt-get install -y --no-install-recommends musl-tools; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends musl-tools
+          fi
       - name: Build locked release
         working-directory: ${{ inputs.directory }}
         shell: bash

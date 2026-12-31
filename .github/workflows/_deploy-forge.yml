@@ -2,24 +2,9 @@
 
 name: Deploy Forge (reusable)
 
-# The Laravel Forge deployment procedure, written once. `kirchDev/app` calls it
-# three times (`ci.yml` for dev and stage, `release.yml` for production)
-# and `discord-presence-bot` a fourth time from its own `release.yml`.
-#
-# NOT A NEW BODY — a lift. `app` already carried this as a repo-local
-# `workflow_call` workflow; it moves here unchanged apart from three things:
-# `runs-on` became the estate's `runner` input, the PHP version became an input
-# because the two callers disagree on it, and the input NAMES were rehyphenated
-# to match the other twenty bodies (`environment_url` -> `environment-url`). The
-# SECRET names keep their underscores: GitHub's secret identifiers may not
-# contain a hyphen, so `forge_api_token` is not a style choice.
-#
-# Secrets cannot be resolved by name inside a reusable workflow — there is no way
-# to build `secrets.DEV_FORGE_API_TOKEN` from an input — so every call site maps
-# its own prefixed secrets onto the four generic names declared here. A call site
-# that forgets one deploys with an empty value, which is exactly what the
-# validation job below is here to catch. `discord-presence-bot` losing that job
-# is how a silent release-without-a-deploy became possible at all (INF-83).
+# Forge deploys the branch configured on the site. Serialize each environment
+# independently and drop superseded branch requests before starting the CLI.
+# Versioned releases and required migrations retain their place in the queue.
 on:
   workflow_call:
     inputs:
@@ -53,6 +38,10 @@ on:
         required: false
         type: string
         default: ''
+      every-revision:
+        description: Preserve every deployment request for branches with required migrations.
+        type: boolean
+        default: false
       php-version:
         description: >-
           PHP the Forge CLI runs on. It provisions the CLI and nothing else — the
@@ -84,18 +73,45 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: deploy-forge-${{ inputs.environment }}
+  queue: max
+  cancel-in-progress: false
+
 jobs:
   # A job of its own, deliberately not a first step of the deployment. A missing
   # secret has to stop the deployment before it starts; folded into the deploy
-  # job it would instead abort it halfway through, after the checkout and the
-  # Forge CLI install, which is a worse thing to read in a failed run.
+  # job it would instead abort it after the environment was entered.
   validate-secrets:
     name: Validate Secrets
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'release'
     runs-on: ${{ inputs.runner }}
     outputs:
+      deploy: ${{ steps.revision.outputs.deploy }}
       valid: ${{ steps.check.outputs.valid }}
     steps:
+      - name: Select current branch deployments and preserve releases
+        id: revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release-tag }}
+          EVERY_REVISION: ${{ inputs.every-revision }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$RELEASE_TAG" && "$EVERY_REVISION" == false && "$GITHUB_REF" == refs/heads/* ]]; then
+            ref=$(jq -rn --arg ref "$GITHUB_REF" '$ref | @uri')
+            current=$(gh api "repos/$GITHUB_REPOSITORY/commits/$ref" --jq .sha)
+            [[ "$current" =~ ^[0-9a-f]{40}$ ]]
+            if [[ "$current" != "$GITHUB_SHA" ]]; then
+              echo "Superseded by $current. Leaving the running site unchanged." >> "$GITHUB_STEP_SUMMARY"
+              echo "deploy=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
+
       - name: Check Required Secrets
+        if: steps.revision.outputs.deploy == 'true'
         id: check
         env:
           SECRET_PREFIX: ${{ inputs.secret-prefix }}
@@ -134,14 +150,12 @@ jobs:
     name: Deploy
     runs-on: ${{ inputs.runner }}
     needs: validate-secrets
-    if: needs.validate-secrets.outputs.valid == 'true'
+    if: needs.validate-secrets.outputs.deploy == 'true' && needs.validate-secrets.outputs.valid == 'true'
+    permissions: {}
     environment:
       name: ${{ inputs.environment }}
       url: ${{ inputs.environment-url }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
       - name: Setup PHP
         uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
         with:
@@ -150,9 +164,11 @@ jobs:
           coverage: none
 
       - name: Require Laravel Forge CLI
+        env:
+          COMPOSER_HOME: ${{ runner.temp }}/forge-cli
         run: |
-          composer global require laravel/forge-cli
-          echo "$HOME/.composer/vendor/bin" >> $GITHUB_PATH
+          composer global require laravel/forge-cli:2.0.4 --no-plugins --no-scripts --no-progress --no-interaction --prefer-dist
+          test -x "$COMPOSER_HOME/vendor/bin/forge"
 
       - name: Deploy to Forge
         env:
@@ -163,24 +179,23 @@ jobs:
           ENVIRONMENT_LABEL: ${{ inputs.environment-label }}
           RELEASE_TAG: ${{ inputs.release-tag }}
         run: |
+          set -euo pipefail
           echo "🚀 Deploying to $ENVIRONMENT_LABEL environment..."
           if [ -n "$RELEASE_TAG" ]; then
             echo "Release: $RELEASE_TAG"
           fi
-          echo "Server: $DEPLOY_SERVER"
-          echo "Site: $DEPLOY_SITE"
           echo ""
-          forge organization:switch "$DEPLOY_ORGANIZATION"
-          forge server:switch "$DEPLOY_SERVER"
-          forge deploy "$DEPLOY_SITE"
+          cli="$RUNNER_TEMP/forge-cli/vendor/bin/forge"
+          "$cli" organization:switch "$DEPLOY_ORGANIZATION"
+          "$cli" server:switch "$DEPLOY_SERVER"
+          "$cli" deploy "$DEPLOY_SITE" --interval=2 --timeout=900
           echo ""
-          echo "✅ Deployment initiated successfully"
+          echo "✅ Forge reported completion"
 
       # A release deployment identifies itself by its tag, a branch deployment by
       # its branch — `release-tag` is what tells the two apart, and it decides
       # both the heading and the second row.
       - name: Deployment Summary
-        if: success()
         env:
           ENVIRONMENT_LABEL: ${{ inputs.environment-label }}
           RELEASE_TAG: ${{ inputs.release-tag }}
@@ -202,6 +217,6 @@ jobs:
           else
             echo "| Branch | $BRANCH |" >> $GITHUB_STEP_SUMMARY
           fi
-          echo "| Commit | \`$COMMIT\` |" >> $GITHUB_STEP_SUMMARY
+          echo "| Triggering commit | \`$COMMIT\` |" >> $GITHUB_STEP_SUMMARY
           echo "| Actor | $ACTOR |" >> $GITHUB_STEP_SUMMARY
           echo "| Time | $(date -u '+%Y-%m-%d %H:%M:%S UTC') |" >> $GITHUB_STEP_SUMMARY

@@ -27,7 +27,7 @@ jobs:
       - uses: ./.github/actions/ci-plan
         id: plan
         with:
-          mode: shadow
+          mode: select
           jobs: |
             {
               "check": ["always", "workflows"],
@@ -52,10 +52,11 @@ jobs:
 
   # Start the repository checks while the change set is being read.
   check:
-    name: CI
+    name: Repository checks
     uses: ./.github/workflows/_ci-check.yml
     with:
       node-version: '26'
+      gate: false
 
   gradle:
     needs: plan
@@ -141,9 +142,9 @@ jobs:
       binary: probe
       version: '1.2.3'
 
-  # Exercise the new aggregate alongside the protected CI / Gate before cutover.
+  # This is the single protected check for the entire CI graph.
   gate:
-    name: CI / Verify plan
+    name: CI / Gate
     if: ${{ !cancelled() && github.event.pull_request.draft == false }}
     needs:
       [
