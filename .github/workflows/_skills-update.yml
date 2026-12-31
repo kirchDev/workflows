@@ -14,11 +14,9 @@ name: Update the Project Agent Skills (reusable)
 # Target dev when it exists and the default branch otherwise. The stub
 # only supplies the trigger.
 #
-# NOT A NESTED CALL OF `_open-regenerated-pr.yml`, deliberately. A body naming
-# another body has to spell out `kirchDev/workflows/…@<ref>` with a hard-coded
-# ref, and a caller pinning this body to one SHA would then run the inner one
-# from another commit — the same pin that lies which ADR-0006 keeps out of the
-# bodies for the composite action. The PR tail is duplicated instead.
+# NOT A NESTED CALL OF `_open-regenerated-pr.yml`, deliberately. A body never
+# calls another body: the calling repository composes the jobs (ADR-0016). The
+# PR tail is duplicated instead.
 #
 # A repo without `skills-lock.json` installs no project skills, so it gets a
 # green no-op rather than an error — the stub can be rolled out estate-wide

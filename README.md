@@ -431,7 +431,7 @@ jobs:
 So a repo that needs a body plus one extra step writes its own job instead of forking the body.
 
 > [!NOTE]
-> The bodies here deliberately do **not** use that action. A reusable workflow resolves `./…` against the **caller's** workspace rather than its own repository, so a body would have to name `kirchDev/workflows/…@<ref>` in full — and `uses:` takes no expression, so that ref would be hard-coded. A caller pinning the body to one SHA would then silently run an action from another. Four duplicated setup lines are cheaper than a pin that lies.
+> Pin the action to the same SHA as the bodies you call. A body here may use it too, through [GitHub's `$/` reference](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idstepsuses). That resolves to this repository at the body's own commit, so the pin you review covers both ([ADR-0016](docs/99.adr/0016-resolve-shared-setup-at-the-workflow-revision.md)). The Node bodies still repeat the setup steps inline.
 
 </details>
 
