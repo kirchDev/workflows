@@ -567,6 +567,104 @@ test('Cargo options preserve existing defaults and pass feature text as one argu
   }
 });
 
+test('a Rust test split passes complementary filters to two required jobs and accepts only a name', () => {
+  const { on, jobs } = parse(
+    readFileSync('.github/workflows/_ci-rust.yml', 'utf8')
+  );
+  const input = on.workflow_call.inputs['test-split'];
+  assert.equal(input.required, false);
+  assert.equal(input.default, '');
+  assert.equal(
+    jobs.build.strategy.matrix.part,
+    `\${{ fromJSON(inputs.test-split == '' && '[""]' || '["split","rest"]') }}`
+  );
+  const step = (name: string) =>
+    jobs.build.steps.find((s: { name?: string }) => s.name === name);
+  // `split` leaves out fmt, Clippy and the cache write. Its cache would lack
+  // Clippy's output, and the first writer of a key wins.
+  for (const [part, full] of [
+    ['', true],
+    ['rest', true],
+    ['split', false]
+  ] as const) {
+    for (const condition of [
+      step('Format check').if,
+      step('Clippy').if,
+      step('Cache the Rust build').with['save-if']
+    ])
+      assert.equal(evaluate(condition, { matrix: { part } }), full, part);
+  }
+  const tests = step('Tests');
+  assert.equal(tests.if, undefined);
+  assert.equal(tests.env.TEST_SPLIT, '${{ inputs.test-split }}');
+  assert.equal(tests.env.TEST_PART, '${{ matrix.part }}');
+
+  const root = mkdtempSync(join(tmpdir(), 'workflow-split-'));
+  const output = join(root, 'arguments');
+  writeFileSync(
+    join(root, 'cargo'),
+    '#!/bin/sh\nprintf "%s\\n" "$@" > "$ARGS_FILE"\nexit "$CARGO_STATUS"\n',
+    { mode: 0o755 }
+  );
+  const run = (split: string, part: string, cargo = 0) => {
+    writeFileSync(output, '');
+    const { status, stdout } = spawnSync('bash', ['-c', tests.run], {
+      env: {
+        ...process.env,
+        PATH: `${root}:${process.env.PATH}`,
+        ARGS_FILE: output,
+        CARGO_STATUS: String(cargo),
+        LOCKED: 'true',
+        ALL_FEATURES: 'true',
+        FEATURES: 'feature-a feature-b',
+        TEST_SPLIT: split,
+        TEST_PART: part
+      },
+      encoding: 'utf8'
+    });
+    const args = readFileSync(output, 'utf8').split('\n').slice(0, -1);
+    return { status, stdout, args };
+  };
+  try {
+    const all = [
+      'test',
+      '--locked',
+      '--all-features',
+      '--features',
+      'feature-a feature-b'
+    ];
+    for (const [name, part, filter] of [
+      ['', '', []],
+      ['a::b_1', 'split', ['--', 'a::b_1']],
+      ['a::b_1', 'rest', ['--', '--skip', 'a::b_1']]
+    ] as const) {
+      for (const cargo of [0, 101]) {
+        const { status, args } = run(name, part, cargo);
+        assert.equal(status, cargo, part);
+        assert.deepEqual(args, [...all, ...filter]);
+      }
+    }
+    for (const [name, part] of [
+      [' ', 'rest'],
+      ['two names', 'rest'],
+      ['--ignored', 'split'],
+      ['a;echo', 'split'],
+      ['$(id)', 'split'],
+      ['a\nb', 'rest'],
+      ['a\n', 'rest'],
+      ['a::b_1', ''],
+      ['a::b_1', 'other']
+    ] as const) {
+      const { status, stdout, args } = run(name, part);
+      assert.equal(status, 1, name);
+      assert.match(stdout, /::error::/);
+      assert.deepEqual(args, [], name);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test('Gradle task arguments remain data and an empty task list fails', () => {
   const root = mkdtempSync(join(tmpdir(), 'workflow-gradle-'));
   const output = join(root, 'arguments');

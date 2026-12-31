@@ -84,7 +84,10 @@ test('Rust uses the requested runner unless the caller supplies a platform matri
     "${{ fromJSON(inputs.platforms || format('[{0}]', toJSON(inputs.runner))) }}"
   );
   assert.equal(jobs.build['runs-on'], '${{ matrix.os }}');
-  assert.equal(jobs.build.name, 'Rust (${{ matrix.os }})');
+  assert.equal(
+    jobs.build.name,
+    "Rust (${{ matrix.os }}${{ matrix.part && format(', {0}', matrix.part) }})"
+  );
   assert.equal(jobs.build.strategy['fail-fast'], false);
   assert.equal(jobs.deny['runs-on'], '${{ inputs.runner }}');
   assert.equal(jobs.gate['runs-on'], '${{ inputs.runner }}');
