@@ -41,11 +41,11 @@ on:
         default: .
       platforms:
         description: >-
-          JSON array of runners to build on. A library needs one; anything
-          shipping a binary wants all three.
+          JSON array of runners for the build matrix. Empty builds once on
+          `runner`. An explicit list overrides `runner` for builds only.
         required: false
         type: string
-        default: '["ubuntu-latest"]'
+        default: ''
       system-dependencies:
         description: >-
           apt packages to install on Linux runners before building — the
@@ -157,7 +157,7 @@ jobs:
       # Windows breaks is the reason for running a matrix at all.
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(inputs.platforms) }}
+        os: ${{ fromJSON(inputs.platforms || format('[{0}]', toJSON(inputs.runner))) }}
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}

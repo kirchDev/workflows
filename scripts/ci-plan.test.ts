@@ -282,3 +282,31 @@ test('all self-checks can resume when a bot-created promotion leaves draft', () 
     assert.ok(trigger.branches.includes('main'), name);
   }
 });
+
+test('the protected status reports the aggregate even when an unrelated smoke is skipped', () => {
+  assert.equal(ci.jobs.gate.name, 'CI / Gate');
+  assert.notEqual(ci.jobs.check.name, 'CI');
+  assert.equal(inputs.mode, 'select');
+  const { jobs } = fixture([], ['README.md'], {
+    INPUT_JOBS: inputs.jobs,
+    INPUT_INCLUDE: inputs.include,
+    INPUT_MODE: inputs.mode
+  });
+  const dependencies = Object.fromEntries(
+    Object.entries(jobs).map(([id, run]) => [
+      id,
+      { result: run ? 'success' : 'skipped' }
+    ])
+  );
+  const plan = { result: 'success', outputs: { jobs: JSON.stringify(jobs) } };
+  const gate = () =>
+    spawnSync(process.execPath, ['.github/actions/ci-gate/index.mjs'], {
+      env: {
+        ...process.env,
+        INPUT_NEEDS: JSON.stringify({ plan, ...dependencies })
+      }
+    }).status;
+  assert.equal(gate(), 0);
+  dependencies.check.result = 'skipped';
+  assert.equal(gate(), 1);
+});

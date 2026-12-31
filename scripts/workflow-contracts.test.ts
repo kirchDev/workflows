@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import {
   mkdtempSync,
   mkdirSync,
@@ -8,7 +9,7 @@ import {
   rmSync,
   writeFileSync
 } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { parse } from 'yaml';
@@ -1457,7 +1458,7 @@ test("a release deletes only the released PR's own branch, never by prefix", () 
 // sees once the pull request's merge commit is checked out: HEAD^1 is the base
 // branch, HEAD the change. `null` in `head` deletes the file.
 type Tree = Record<string, string | null>;
-function ownedFiles(
+async function ownedFiles(
   base: Tree,
   head: Tree,
   labels: string[] = [],
@@ -1495,7 +1496,7 @@ function ownedFiles(
     write(head);
     const group = options.event === 'merge_group';
     const output = join(root, 'output');
-    const run = spawnSync(
+    const run = spawn(
       'bash',
       [
         '-c',
@@ -1518,10 +1519,15 @@ function ownedFiles(
           DIFF_BASE: options.event ? (group ? policy : immediate) : '',
           POLICY_BASE: options.event ? policy : ''
         },
-        encoding: 'utf8'
+        stdio: ['ignore', 'pipe', 'pipe']
       }
     );
-    return { status: run.status, log: run.stdout + run.stderr };
+    const [[status], stdout, stderr] = await Promise.all([
+      once(run, 'close'),
+      run.stdout.toArray(),
+      run.stderr.toArray()
+    ]);
+    return { status, log: Buffer.concat([...stdout, ...stderr]).toString() };
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -1547,7 +1553,41 @@ const RELEASE_CONFIG = JSON.stringify({
   }
 });
 
-test('release ownership holds over the full merge group while a stack layer uses its immediate base', () => {
+// Each fixture owns a temporary repository. Let the independent guard processes
+// overlap while still reporting failures against the precise file and case.
+function checkOwnershipCases(
+  name: string,
+  base: Tree,
+  cases: [Tree, boolean][]
+) {
+  test(
+    name,
+    { concurrency: Math.min(availableParallelism(), 6) },
+    async (t) => {
+      await Promise.all(
+        cases.map(([change, owned], i) => {
+          const [path] = Object.keys(change);
+          return t.test(
+            `${i + 1} ${path} (${owned ? 'protected' : 'editable'})`,
+            async () => {
+              const run = await ownedFiles(base, change);
+              assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
+              if (owned)
+                assert.ok(
+                  run.log.includes(`::error file=${path}::`),
+                  `${path}: ${run.log}`
+                );
+              else
+                assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
+            }
+          );
+        })
+      );
+    }
+  );
+}
+
+test('release ownership holds over the full merge group while a stack layer uses its immediate base', async () => {
   const base = {
     'release-please-config.json': RELEASE_CONFIG,
     'CHANGELOG.md': 'Released\n',
@@ -1557,18 +1597,22 @@ test('release ownership holds over the full merge group while a stack layer uses
   const middleWithoutPolicy = { ...middle, 'release-please-config.json': null };
   const layer = { 'package.json': '{"version":"2.0.0"}' };
   assert.equal(
-    ownedFiles(base, { 'index.js': '' }, [], { middle, event: 'pull_request' })
-      .status,
+    (
+      await ownedFiles(base, { 'index.js': '' }, [], {
+        middle,
+        event: 'pull_request'
+      })
+    ).status,
     0
   );
-  const stack = ownedFiles(base, layer, [], {
+  const stack = await ownedFiles(base, layer, [], {
     middle: middleWithoutPolicy,
     event: 'pull_request'
   });
   assert.equal(stack.status, 1, stack.log);
   assert.match(stack.log, /package\.json/);
   assert.doesNotMatch(stack.log, /CHANGELOG\.md/);
-  const group = ownedFiles(base, layer, ['release-please: override'], {
+  const group = await ownedFiles(base, layer, ['release-please: override'], {
     middle,
     event: 'merge_group'
   });
@@ -1675,8 +1719,8 @@ const RELEASE_BASE: Tree = {
   'tools/e/x.toml': 'version = "1.0.0"\ntitle = "e"\n'
 };
 
-test('a repo without a release-please config passes whatever it changes', () => {
-  const run = ownedFiles(
+test('a repo without a release-please config passes whatever it changes', async () => {
+  const run = await ownedFiles(
     { 'CHANGELOG.md': '# Changelog\n', 'package.json': '{"version": "1.0.0"}' },
     { 'CHANGELOG.md': '# Edited\n', 'package.json': '{"version": "2.0.0"}' }
   );
@@ -1684,8 +1728,8 @@ test('a repo without a release-please config passes whatever it changes', () => 
   assert.doesNotMatch(run.log, /::error/);
 });
 
-test('bumpthis protects the default changelog from the base configuration', () => {
-  const run = ownedFiles(
+test('bumpthis protects the default changelog from the base configuration', async () => {
+  const run = await ownedFiles(
     { 'bumpthis.json': '{}', 'CHANGELOG.md': '# Changelog\n' },
     { 'bumpthis.json': null, 'CHANGELOG.md': '# Edited\n' }
   );
@@ -1693,7 +1737,7 @@ test('bumpthis protects the default changelog from the base configuration', () =
   assert.match(run.log, /::error file=CHANGELOG\.md::/);
 });
 
-test('bumpthis derives custom and component-default changelogs in every format', () => {
+test('bumpthis derives custom and component-default changelogs in every format', async () => {
   const configs = {
     'bumpthis.toml':
       '[components.web]\npath = "apps/web"\n[components.cli]\n[changelog-files]\nweb = "docs/WEB.md"\n',
@@ -1703,7 +1747,7 @@ test('bumpthis derives custom and component-default changelogs in every format',
       '{"components":{"web":{"path":"apps/web"},"cli":{}},"changelog-files":{"web":"docs/WEB.md"}}'
   };
   for (const [file, config] of Object.entries(configs)) {
-    const run = ownedFiles(
+    const run = await ownedFiles(
       {
         [file]: config,
         'apps/web/CHANGELOG.md': '# Unused\n',
@@ -1723,27 +1767,27 @@ test('bumpthis derives custom and component-default changelogs in every format',
   }
 });
 
-test('bumpthis protects the selected version field and allows dependency edits', () => {
+test('bumpthis protects the selected version field and allows dependency edits', async () => {
   const base = {
     'bumpthis.json':
       '{"version-files":[{"path":"package.json","updater":"json","key":"$.version"}]}',
     'package.json': '{"version":"1.0.0","dependencies":{"lib":"^1"}}',
     'package-lock.json': '{"version":"1.0.0"}'
   };
-  const version = ownedFiles(base, {
+  const version = await ownedFiles(base, {
     'package.json': '{"version":"2.0.0","dependencies":{"lib":"^1"}}'
   });
   assert.equal(version.status, 1, version.log);
   assert.match(version.log, /::error file=package\.json::/);
 
-  const dependency = ownedFiles(base, {
+  const dependency = await ownedFiles(base, {
     'package.json': '{"version":"1.0.0","dependencies":{"lib":"^2"}}',
     'package-lock.json': '{"version":"2.0.0"}'
   });
   assert.equal(dependency.status, 0, dependency.log);
 });
 
-test('bumpthis protects the manifests it discovers without a config entry', () => {
+test('bumpthis protects the manifests it discovers without a config entry', async () => {
   const lock = (own: string, lib: string) =>
     `version = 4\n\n[[package]]\nname = "crate"\nversion = "${own}"\n\n[[package]]\nname = "lib"\nversion = "${lib}"\n`;
   const crate = (version: string, lib: string) =>
@@ -1763,11 +1807,11 @@ test('bumpthis protects the manifests it discovers without a config entry', () =
       [`${root}Cargo.toml`, crate('2.0.0', '1')],
       [`${root}package.json`, '{"version":"2.0.0","dependencies":{"a":"^1"}}']
     ] as const) {
-      const rejected = ownedFiles(base, { [file]: text });
+      const rejected = await ownedFiles(base, { [file]: text });
       assert.equal(rejected.status, 1, rejected.log);
       assert.ok(rejected.log.includes(`::error file=${file}::`), rejected.log);
     }
-    const dependencies = ownedFiles(base, {
+    const dependencies = await ownedFiles(base, {
       'Cargo.lock': lock('1.0.0', '1.1.0'),
       [`${root}Cargo.toml`]: crate('1.0.0', '1.1'),
       [`${root}package.json`]: '{"version":"1.0.0","dependencies":{"a":"^2"}}'
@@ -1776,7 +1820,7 @@ test('bumpthis protects the manifests it discovers without a config entry', () =
   }
 });
 
-test('bumpthis guards declared version markers with the existing override label', () => {
+test('bumpthis guards declared version markers with the existing override label', async () => {
   const base = {
     'bumpthis.toml':
       '[version-markers]\n"example.js" = ["// release version"]\n',
@@ -1787,22 +1831,22 @@ test('bumpthis guards declared version markers with the existing override label'
     'example.js':
       'const version = "2.0.0"; // release version\nlet name = "a";\n'
   };
-  const rejected = ownedFiles(base, change);
+  const rejected = await ownedFiles(base, change);
   assert.equal(rejected.status, 1, rejected.log);
   assert.match(rejected.log, /::error file=example\.js::/);
 
-  const allowed = ownedFiles(base, change, ['release-please: override']);
+  const allowed = await ownedFiles(base, change, ['release-please: override']);
   assert.equal(allowed.status, 0, allowed.log);
   assert.match(allowed.log, /::warning file=example\.js::/);
 
-  const unrelated = ownedFiles(base, {
+  const unrelated = await ownedFiles(base, {
     'example.js':
       'const version = "1.0.0"; // release version\nlet name = "b";\n'
   });
   assert.equal(unrelated.status, 0, unrelated.log);
 });
 
-test('bumpthis follows a filter to one array entry and allows the others to change', () => {
+test('bumpthis follows a filter to one array entry and allows the others to change', async () => {
   const lock = (own: string, lib: string) =>
     `version = 4\n\n[[package]]\nname = "app"\nversion = "${own}"\n\n[[package]]\nname = "lib"\nversion = "${lib}"\n`;
   for (const key of [
@@ -1815,19 +1859,19 @@ test('bumpthis follows a filter to one array entry and allows the others to chan
       }),
       'src/Cargo.lock': lock('1.0.0', '1.0.0')
     };
-    const version = ownedFiles(base, {
+    const version = await ownedFiles(base, {
       'src/Cargo.lock': lock('2.0.0', '1.0.0')
     });
     assert.equal(version.status, 1, version.log);
     assert.match(version.log, /::error file=src\/Cargo\.lock::/);
 
-    const dependency = ownedFiles(base, {
+    const dependency = await ownedFiles(base, {
       'src/Cargo.lock': lock('1.0.0', '1.1.0')
     });
     assert.equal(dependency.status, 0, dependency.log);
 
     // A second entry of that name leaves nothing to select, so the file counts whole.
-    const ambiguous = ownedFiles(
+    const ambiguous = await ownedFiles(
       {
         ...base,
         'src/Cargo.lock': `${lock('1.0.0', '1.0.0')}\n[[package]]\nname = "app"\nversion = "0.1.0"\n`
@@ -1838,12 +1882,12 @@ test('bumpthis follows a filter to one array entry and allows the others to chan
   }
 });
 
-test('bumpthis protects the whole file when the version selector cannot be followed', () => {
+test('bumpthis protects the whole file when the version selector cannot be followed', async () => {
   for (const key of ['$.missing', '$.packages[?@.name == "app"].version']) {
     const config = JSON.stringify({
       'version-files': [{ path: 'package.json', updater: 'json', key }]
     });
-    const run = ownedFiles(
+    const run = await ownedFiles(
       { 'bumpthis.json': config, 'package.json': '{"name":"app"}' },
       { 'package.json': '{"name":"renamed"}' }
     );
@@ -1852,19 +1896,19 @@ test('bumpthis protects the whole file when the version selector cannot be follo
   }
 });
 
-test('bumpthis rejects malformed or multiple native configs even with the override', () => {
+test('bumpthis rejects malformed or multiple native configs even with the override', async () => {
   for (const [file, invalid] of [
     ['bumpthis.toml', 'draft = invalid'],
     ['bumpthis.yaml', 'version-files: ['],
     ['bumpthis.json', '{"version-files":{}}']
   ]) {
-    const run = ownedFiles({ [file]: invalid }, { [file]: null }, [
+    const run = await ownedFiles({ [file]: invalid }, { [file]: null }, [
       'release-please: override'
     ]);
     assert.equal(run.status, 1, run.log);
     assert.ok(run.log.includes(`::error file=${file}::`), run.log);
   }
-  const multiple = ownedFiles(
+  const multiple = await ownedFiles(
     { 'bumpthis.toml': 'draft = true', 'bumpthis.yaml': '{}' },
     { 'bumpthis.toml': null }
   );
@@ -1872,8 +1916,8 @@ test('bumpthis rejects malformed or multiple native configs even with the overri
   assert.match(multiple.log, /::error.*bumpthis\.toml.*bumpthis\.yaml/);
 });
 
-test('the base bumpthis config takes precedence over release-please during migration', () => {
-  const run = ownedFiles(
+test('the base bumpthis config takes precedence over release-please during migration', async () => {
+  const run = await ownedFiles(
     {
       ...RELEASE_BASE,
       'bumpthis.json': '{"changelog-files":{".":"NEWS.md"}}',
@@ -1894,8 +1938,10 @@ test('the base bumpthis config takes precedence over release-please during migra
   );
 });
 
-test('the owned files are derived from the release-please config and manifest', () => {
-  for (const [change, owned] of [
+checkOwnershipCases(
+  'the owned files are derived from the release-please config and manifest',
+  RELEASE_BASE,
+  [
     [{ '.release-please-manifest.json': '{".": "1.1.0"}\n' }, true],
     [{ 'CHANGELOG.md': '# Changelog\n\n## 1.1.0\n' }, true],
     [{ 'crates/x/HISTORY.md': '# History\n\n## 1.1.0\n' }, true],
@@ -1933,7 +1979,9 @@ test('the owned files are derived from the release-please config and manifest', 
     [{ 'tools/y/version.txt': '1.1.0\n' }, true],
     [{ 'lib/p/composer.json': '{"name": "p/p", "version": "1.1.0"}\n' }, true],
     [
-      { 'lib/p/composer.json': '{"name": "p/renamed", "version": "1.0.0"}\n' },
+      {
+        'lib/p/composer.json': '{"name": "p/renamed", "version": "1.0.0"}\n'
+      },
       false
     ],
     [
@@ -1961,18 +2009,8 @@ test('the owned files are derived from the release-please config and manifest', 
       false
     ],
     [{ 'tools/e/x.toml': 'version = "1.0.0"\ntitle = "f"\n' }, true]
-  ] as [Tree, boolean][]) {
-    const [path] = Object.keys(change);
-    const run = ownedFiles(RELEASE_BASE, change);
-    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
-    if (owned)
-      assert.ok(
-        run.log.includes(`::error file=${path}::`),
-        `${path}: ${run.log}`
-      );
-    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
-  }
-});
+  ]
+);
 
 // One package per strategy whose version files go beyond a manifest field.
 // Every file carries a dependency beside the version, so a fixture can bump
@@ -2048,8 +2086,10 @@ const STRATEGY_BASE: Tree = {
   'rust/r/b/Cargo.toml': '[package]\nname = "b"\nversion = "1.0.0"\n'
 };
 
-test('the version files each strategy writes are owned, and only their version', () => {
-  for (const [change, owned] of [
+checkOwnershipCases(
+  'the version files each strategy writes are owned, and only their version',
+  STRATEGY_BASE,
+  [
     // go: the configured version-file's `const Version`
     [
       {
@@ -2192,11 +2232,15 @@ test('the version files each strategy writes are owned, and only their version',
       false
     ],
     [
-      { 'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.1.0', b: '1.0.0' }, '1.0.0') },
+      {
+        'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.1.0', b: '1.0.0' }, '1.0.0')
+      },
       true
     ],
     [
-      { 'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.0.0', b: '1.0.0' }, '1.1.0') },
+      {
+        'rust/w/Cargo.lock': CARGO_LOCK({ a: '1.0.0', b: '1.0.0' }, '1.1.0')
+      },
       false
     ],
     // rust single crate: its own Cargo.lock entry
@@ -2216,28 +2260,18 @@ test('the version files each strategy writes are owned, and only their version',
       { 'rust/r/a/Cargo.toml': RUST_REGISTRY_A('1.0.0', '1.0.0', '1.1.0') },
       true
     ]
-  ] as [Tree, boolean][]) {
-    const [path] = Object.keys(change);
-    const run = ownedFiles(STRATEGY_BASE, change);
-    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
-    if (owned)
-      assert.ok(
-        run.log.includes(`::error file=${path}::`),
-        `${path}: ${run.log}`
-      );
-    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
-  }
-});
+  ]
+);
 
-test('the Cargo version compares as the parsed TOML value, not as the line', () => {
-  const spaced = ownedFiles(RELEASE_BASE, {
+test('the Cargo version compares as the parsed TOML value, not as the line', async () => {
+  const spaced = await ownedFiles(RELEASE_BASE, {
     'crates/x/Cargo.toml':
       '[package]\nname = "x"\nversion   =   "1.0.0" # spacing only\n\n[dependencies]\nserde = "1.0.0"\n'
   });
   assert.equal(spaced.status, 0, spaced.log);
   assert.doesNotMatch(spaced.log, /::error/);
 
-  const quoted = ownedFiles(STRATEGY_BASE, {
+  const quoted = await ownedFiles(STRATEGY_BASE, {
     'rust/s/Cargo.toml':
       '[package]\nname = "s"\n"version" = "1.1.0"\n\n[dependencies]\nserde = "1.0.0"\n'
   });
@@ -2247,7 +2281,7 @@ test('the Cargo version compares as the parsed TOML value, not as the line', () 
     quoted.log
   );
 
-  const dependency = ownedFiles(STRATEGY_BASE, {
+  const dependency = await ownedFiles(STRATEGY_BASE, {
     'rust/s/Cargo.toml':
       '[package]\nname = "s"\n"version" = "1.0.0"\n\n[dependencies]\nserde = "1.1.0"\n'
   });
@@ -2348,8 +2382,10 @@ const OTHER_BASE: Tree = {
   'php/y/A/VERSION': '1.0.0\n'
 };
 
-test("every other strategy's version files are owned, and only their version", () => {
-  for (const [change, owned] of [
+checkOwnershipCases(
+  "every other strategy's version files are owned, and only their version",
+  OTHER_BASE,
+  [
     // helm: Chart.yaml's top-level version, not its description or a dependency's
     [{ 'helm/c/Chart.yaml': HELM_CHART('1.1.0', 'A chart', '1.0.0') }, true],
     [{ 'helm/c/Chart.yaml': HELM_CHART('1.0.0', 'The chart', '1.0.0') }, false],
@@ -2645,27 +2681,17 @@ test("every other strategy's version files are owned, and only their version", (
       },
       false
     ]
-  ] as [Tree, boolean][]) {
-    const [path] = Object.keys(change);
-    const run = ownedFiles(OTHER_BASE, change);
-    assert.equal(run.status, owned ? 1 : 0, `${path}: ${run.log}`);
-    if (owned)
-      assert.ok(
-        run.log.includes(`::error file=${path}::`),
-        `${path}: ${run.log}`
-      );
-    else assert.doesNotMatch(run.log, /::error/, `${path}: ${run.log}`);
-  }
-});
+  ]
+);
 
-test('adding a missing owned file passes, deleting an existing one fails', () => {
+test('adding a missing owned file passes, deleting an existing one fails', async () => {
   const { 'CHANGELOG.md': _, ...withoutChangelog } = RELEASE_BASE;
-  const added = ownedFiles(withoutChangelog, {
+  const added = await ownedFiles(withoutChangelog, {
     'CHANGELOG.md': '# Changelog\n'
   });
   assert.equal(added.status, 0, added.log);
 
-  const onboarded = ownedFiles(
+  const onboarded = await ownedFiles(
     { 'package.json': '{"version": "0.0.0"}\n' },
     {
       'release-please-config.json': RELEASE_CONFIG,
@@ -2680,15 +2706,15 @@ test('adding a missing owned file passes, deleting an existing one fails', () =>
     'CHANGELOG.md',
     'tools/y/version.txt'
   ]) {
-    const deleted = ownedFiles(RELEASE_BASE, { [path]: null });
+    const deleted = await ownedFiles(RELEASE_BASE, { [path]: null });
     assert.equal(deleted.status, 1, `${path}: ${deleted.log}`);
     assert.ok(deleted.log.includes(`::error file=${path}::`), deleted.log);
     assert.match(deleted.log, /deleted/u);
   }
 });
 
-test("the base branch's config decides, so a pull request cannot drop its own check", () => {
-  const run = ownedFiles(RELEASE_BASE, {
+test("the base branch's config decides, so a pull request cannot drop its own check", async () => {
+  const run = await ownedFiles(RELEASE_BASE, {
     'release-please-config.json': null,
     'CHANGELOG.md': '# Edited\n'
   });
@@ -2696,12 +2722,12 @@ test("the base branch's config decides, so a pull request cannot drop its own ch
   assert.ok(run.log.includes('::error file=CHANGELOG.md::'), run.log);
 });
 
-test('the failure names the file and why release-please owns it; the label overrides it visibly', () => {
+test('the failure names the file and why release-please owns it; the label overrides it visibly', async () => {
   const change = {
     'CHANGELOG.md': '# Edited\n',
     'package.json': '{"name": "a", "version": "9.9.9", "dependencies": {}}\n'
   };
-  const refused = ownedFiles(RELEASE_BASE, change);
+  const refused = await ownedFiles(RELEASE_BASE, change);
   assert.equal(refused.status, 1, refused.log);
   const lines = refused.log.split('\n');
   const changelog = lines.find((line) =>
@@ -2723,7 +2749,7 @@ test('the failure names the file and why release-please owns it; the label overr
     );
   }
 
-  const overridden = ownedFiles(RELEASE_BASE, change, [
+  const overridden = await ownedFiles(RELEASE_BASE, change, [
     'feature',
     'release-please: override'
   ]);
@@ -2738,7 +2764,7 @@ test('the failure names the file and why release-please owns it; the label overr
     overridden.log
   );
 
-  const unrelated = ownedFiles(RELEASE_BASE, change, ['override']);
+  const unrelated = await ownedFiles(RELEASE_BASE, change, ['override']);
   assert.equal(unrelated.status, 1, unrelated.log);
 });
 
