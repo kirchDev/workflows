@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=https://json.schemastore.org/github-workflow.json
 name: Test external setup resolution (reusable)
 
-# Acceptance test for ADR-0006. Only a separate repository can demonstrate
+# Acceptance test for ADR-0016. Only a separate repository can demonstrate
 # that the composite comes from this workflow while checkout uses the caller.
 on:
   workflow_call:
