@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -36,6 +37,25 @@ const profiles = {
 };
 const all = Object.fromEntries(Object.keys(profiles).map((id) => [id, true]));
 
+function runPlan(cwd: string, options: NodeJS.ProcessEnv) {
+  return spawnSync(
+    process.execPath,
+    [resolve('.github/actions/ci-plan/index.mjs')],
+    {
+      cwd,
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        ...omitted,
+        INPUT_JOBS: JSON.stringify(profiles),
+        GITHUB_WORKFLOW_REF:
+          'kirchDev/workflows/.github/workflows/ci.yml@refs/pull/1/merge',
+        ...options
+      }
+    }
+  );
+}
+
 function fixture(
   before: string[],
   after: string[],
@@ -50,8 +70,10 @@ function fixture(
         ...process.env,
         GIT_AUTHOR_NAME: 'CI',
         GIT_AUTHOR_EMAIL: 'ci@example.org',
+        GIT_AUTHOR_DATE: '2026-01-01T00:00:00Z',
         GIT_COMMITTER_NAME: 'CI',
-        GIT_COMMITTER_EMAIL: 'ci@example.org'
+        GIT_COMMITTER_EMAIL: 'ci@example.org',
+        GIT_COMMITTER_DATE: '2026-01-01T00:00:00Z'
       }
     }).trim();
   try {
@@ -88,35 +110,29 @@ function fixture(
     );
     git('update-ref', 'HEAD', sha);
     if (options.SHALLOW) writeFileSync(join(cwd, '.git/shallow'), sha + '\n');
+    if (options.SUBDIR) git('config', 'diff.relative', 'true');
     const event = join(cwd, 'event');
     const output = join(cwd, 'output');
+    const ref = options.BASE ?? 'dev';
     writeFileSync(
       event,
       JSON.stringify({
-        pull_request: { base: { sha: base }, head: { sha: head } }
+        pull_request: {
+          base: { sha: options.BASE_SHA ?? base, ref: ref || undefined },
+          head: { sha: options.HEAD_SHA ?? head, ref: 'feature' },
+          merge_commit_sha: options.MERGE_SHA ?? sha
+        }
       })
     );
-    const result = spawnSync(
-      process.execPath,
-      [resolve('.github/actions/ci-plan/index.mjs')],
-      {
-        cwd,
-        encoding: 'utf8',
-        env: {
-          ...process.env,
-          ...omitted,
-          INPUT_JOBS: JSON.stringify(profiles),
-          INPUT_MODE: 'select',
-          GITHUB_EVENT_NAME: 'pull_request',
-          GITHUB_EVENT_PATH: event,
-          GITHUB_SHA: sha,
-          GITHUB_WORKFLOW_REF:
-            'kirchDev/workflows/.github/workflows/ci.yml@refs/pull/1/merge',
-          GITHUB_OUTPUT: output,
-          ...options
-        }
-      }
-    );
+    const result = runPlan(join(cwd, options.SUBDIR ?? ''), {
+      INPUT_MODE: 'select',
+      GITHUB_EVENT_NAME: 'pull_request',
+      GITHUB_EVENT_PATH: event,
+      GITHUB_BASE_REF: ref,
+      GITHUB_SHA: sha,
+      GITHUB_OUTPUT: output,
+      ...options
+    });
     assert.equal(result.status, 0, result.stderr);
     const outputs = Object.fromEntries(
       readFileSync(output, 'utf8')
@@ -250,10 +266,11 @@ const exclude = {
     go: ['apps/', 'docs/', '.github/workflows/site.yml', 'tests/', 'AGENTS.md']
   })
 };
+const named = { ...exclude, 'INPUT_EXCLUDE-BASES': '["dev","next/2.x"]' };
 const report = (...ids: string[]) =>
   `CI plan exclude (shadow): ${JSON.stringify(ids)}\n`;
 
-test('exclusions shrink the proposal, add one log line and never change the jobs', () => {
+test('without exclude-bases, exclusions only shrink the proposal in either mode', () => {
   const files = ['apps/logo.svg', 'docs/a.svg', '.github/workflows/site.yml'];
   for (const INPUT_MODE of ['select', 'shadow']) {
     const plain = fixture(files, files, { INPUT_MODE });
@@ -270,6 +287,46 @@ test('exclusions shrink the proposal, add one log line and never change the jobs
   }
 });
 
+test('select applies exclusions on each named base', () => {
+  const narrowed = { ...all, rust: false, go: false };
+  for (const BASE of ['dev', 'next/2.x']) {
+    assert.deepEqual(fixture([], ['docs/a.svg'], { ...named, BASE }), {
+      jobs: narrowed,
+      proposed: narrowed,
+      log: `CI plan (select): ${JSON.stringify(all)}\nCI plan exclude (applied): ["rust","go"]\n`
+    });
+  }
+});
+
+test('retargeting the same head requires an exact match in the event and runner', () => {
+  const files = ['docs/a.svg'];
+  const reported = fixture([], files, exclude);
+  for (const options of [
+    { BASE: 'main' },
+    { BASE: 'feature/below' },
+    { BASE: 'Dev' },
+    { BASE: 'dev-old' },
+    { BASE: 'next/2ax' },
+    { BASE: 'refs/heads/dev' },
+    { BASE: '', GITHUB_BASE_REF: 'dev' },
+    { BASE: 'main', GITHUB_BASE_REF: 'dev' },
+    { BASE: 'dev', GITHUB_BASE_REF: 'main' },
+    { BASE: 'dev', GITHUB_BASE_REF: 'next/2.x' },
+    { GITHUB_BASE_REF: '' },
+    { GITHUB_BASE_REF: undefined }
+  ]) {
+    assert.deepEqual(
+      fixture([], files, { ...named, ...options }),
+      reported,
+      JSON.stringify(options)
+    );
+  }
+  assert.deepEqual(
+    fixture([], files, { ...named, INPUT_MODE: 'shadow' }),
+    fixture([], files, { ...exclude, INPUT_MODE: 'shadow' })
+  );
+});
+
 test('exclusions only remove jobs that the plan would start, and never the last one', () => {
   // The profile selects Go for this deletion. Its list overrules the profile.
   const deleted = fixture(['tests/main.go'], [], exclude);
@@ -280,6 +337,14 @@ test('exclusions only remove jobs that the plan would start, and never the last 
     rust: false
   });
   assert.deepEqual(deleted.proposed, { ...deleted.jobs, go: false });
+  assert.deepEqual(
+    fixture(['tests/main.go'], [], named).jobs,
+    deleted.proposed
+  );
+  assert.deepEqual(
+    fixture(['tests/main.go'], [], { ...named, BASE: 'main' }),
+    deleted
+  );
   const page = fixture([], ['docs/a.md'], exclude);
   assert.deepEqual(page.proposed, page.jobs);
   assert.ok(page.log.endsWith(report()));
@@ -296,6 +361,13 @@ test('exclusions only remove jobs that the plan would start, and never the last 
   });
   assert.deepEqual(last.proposed, { rust: true });
   assert.ok(last.log.endsWith(report()));
+  const eligible = fixture([], ['docs/a.svg'], {
+    ...named,
+    INPUT_JOBS: '{"check":"always","rust":"rust","go":"go"}',
+    INPUT_EVENTS: '{"check":["push"]}'
+  });
+  assert.deepEqual(eligible.jobs, { check: false, rust: true, go: true });
+  assert.deepEqual(eligible.proposed, eligible.jobs);
 });
 
 test('mixed changes and moves between lists keep every job', () => {
@@ -306,6 +378,9 @@ test('mixed changes and moves between lists keep every job', () => {
       ['docs/a.svg', 'AGENTS.md']
     ],
     [[], ['docs/a.svg', 'unlisted']],
+    [[], ['docs/a.svg', 'docs/line\nbreak.svg']],
+    [[], ['docs/a.svg', '.github/workflows/ci.yml']],
+    [[], ['docs/a.svg', '.github/actions/ci-plan/action.yml']],
     [[], ['docs.svg']],
     [[], ['AGENTS.md.orig']],
     [['docs/a.svg'], ['tests/a.svg']],
@@ -315,6 +390,7 @@ test('mixed changes and moves between lists keep every job', () => {
     const { log, ...plans } = fixture(before, after, exclude);
     assert.deepEqual(plans, { jobs: all, proposed: all }, after.join());
     assert.ok(log.endsWith(report()));
+    assert.deepEqual(fixture(before, after, named).jobs, all, after.join());
   }
   assert.deepEqual(fixture(['docs/a.svg'], ['apps/b.svg'], exclude).proposed, {
     ...all,
@@ -330,8 +406,12 @@ test('file types, missing history and other events keep every job', () => {
     { MODE: '160000' },
     { SHALLOW: 'true' },
     { GITHUB_SHA: '0'.repeat(40) },
+    { BASE_SHA: '1'.repeat(40) },
+    { HEAD_SHA: '2'.repeat(40) },
     { GITHUB_EVENT_PATH: '/missing/fixture' },
     { GITHUB_EVENT_NAME: 'push' },
+    { GITHUB_EVENT_NAME: 'merge_group' },
+    { GITHUB_EVENT_NAME: 'workflow_dispatch' },
     { GITHUB_EVENT_NAME: 'pull_request_target' },
     // Any workflow could hold the rules.
     { GITHUB_WORKFLOW_REF: '' }
@@ -343,7 +423,32 @@ test('file types, missing history and other events keep every job', () => {
     const message = JSON.stringify(options);
     assert.deepEqual(plans, { jobs: all, proposed: all }, message);
     assert.ok(log.endsWith(report()), message);
+    assert.deepEqual(
+      fixture([], ['docs/a.svg'], { ...named, ...options }),
+      { log, ...plans },
+      message
+    );
   }
+});
+
+test('conflicting merge or incomplete workflow identity cannot grant a skip', () => {
+  for (const options of [
+    { MERGE_SHA: '1'.repeat(40) },
+    { GITHUB_WORKFLOW_REF: 'kirchDev/workflows/.github/workflows/ci.yml@' }
+  ]) {
+    const result = fixture([], ['docs/a.svg'], { ...named, ...options });
+    assert.deepEqual(result.jobs, all, JSON.stringify(options));
+    assert.match(result.log, /exclude \(shadow\)/);
+  }
+});
+
+test('a relative diff must not hide changes outside the current directory', () => {
+  const result = fixture([], ['sub/docs/a.svg', 'src/main.rs'], {
+    ...named,
+    SUBDIR: 'sub'
+  });
+  assert.deepEqual(result.jobs, all);
+  assert.deepEqual(result.proposed, all);
 });
 
 test('broken, contradicting and self-serving exclusions fail at planning time', () => {
@@ -380,9 +485,65 @@ test('broken, contradicting and self-serving exclusions fail at planning time', 
   }
 });
 
+test('invalid exclude-bases fail before writing any plan, even on a push in shadow mode', (t) => {
+  // Configuration errors must fail independently of the checkout.
+  const cwd = mkdtempSync(join(tmpdir(), 'plan-'));
+  t.after(() => rmSync(cwd, { force: true, recursive: true }));
+  const output = join(cwd, 'output');
+  function reject(
+    input: string,
+    message: RegExp,
+    paths = exclude.INPUT_EXCLUDE
+  ) {
+    const result = runPlan(cwd, {
+      INPUT_EXCLUDE: paths,
+      'INPUT_EXCLUDE-BASES': input,
+      GITHUB_EVENT_NAME: 'push',
+      GITHUB_OUTPUT: output
+    });
+    assert.equal(result.status, 1, input);
+    assert.match(result.stderr, message, input);
+    assert.ok(!existsSync(output), input);
+  }
+  reject('[', /SyntaxError/);
+  const invalid = [
+    'dev',
+    {},
+    [],
+    [1],
+    [null],
+    [['dev']],
+    [''],
+    ['dev', 'release/*'],
+    ['dev|main'],
+    ['^dev$'],
+    ['next/[12]'],
+    ['dev main'],
+    ['refs/heads/dev'],
+    ['a'.repeat(40)],
+    ['HEAD'],
+    ['-dev'],
+    ['/dev'],
+    ['dev/'],
+    ['dev//next'],
+    ['dev..old'],
+    ['dev.'],
+    ['dev/.hidden'],
+    ['dev.lock/next']
+  ];
+  for (const value of invalid) {
+    reject(JSON.stringify(value), /branch name|git check-ref-format/);
+  }
+  for (const INPUT_EXCLUDE of ['', '{}', '{"rust":[]}']) {
+    reject('["dev"]', /exclude-bases requires/, INPUT_EXCLUDE);
+  }
+});
+
 test('every declared input reaches the script', () => {
   // The runner would log a default for callers that never set the input.
   assert.equal(omitted.INPUT_EXCLUDE, '');
+  assert.equal(omitted['INPUT_EXCLUDE-BASES'], '');
+  assert.ok(!Object.hasOwn(action.inputs['exclude-bases'], 'default'));
   for (const name of Object.keys(omitted)) {
     assert.throws(() => fixture([], [], { [name]: '[]' }), /Error:/, name);
   }
@@ -467,6 +628,7 @@ test('the gate rejects a missing, cancelled or skipped required job and every un
     { plan, check: success },
     { plan, build: skipped },
     { plan: skipped, check: success, build: skipped },
+    { plan: { ...plan, result: 'failure' }, check: success, build: skipped },
     { plan, check: skipped, build: skipped },
     { plan, check: success, build: skipped, extra: success },
     { plan: { ...plan, outputs: { jobs: '{"check":false}' } }, check: skipped },

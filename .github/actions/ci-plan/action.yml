@@ -7,10 +7,12 @@ inputs:
   include:
     description: JSON map from job IDs to extra paths. End a directory with a slash.
     default: '{}'
-  # The runner logs every default. Without one, callers that omit this input
+  # The runner logs every default. Without one, callers that omit these inputs
   # keep their logs unchanged.
   exclude:
-    description: JSON map from job IDs to paths that cannot affect them. Reported in proposed, never applied to jobs.
+    description: JSON map from job IDs to paths that cannot affect them. Only affects proposed unless exclude-bases applies.
+  exclude-bases:
+    description: JSON array of literal base branch names. In select mode, apply exclusions to pull requests targeting those branches.
   events:
     description: JSON map from event-specific job IDs to allowed CI event names.
     default: '{}'
