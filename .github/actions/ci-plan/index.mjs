@@ -18,10 +18,10 @@ const profiles = new Set([
 ]);
 // GitHub names the workflow that started the run. That file holds the rules,
 // unless a reusable workflow plans the jobs.
-const caller =
-  /^[^/]+\/[^/]+\/(\.github\/workflows\/[^/]+)@/.exec(
+const [, caller = '', revision = ''] =
+  /^[^/]+\/[^/]+\/(\.github\/workflows\/[^/]+)@(.*)/.exec(
     process.env.GITHUB_WORKFLOW_REF
-  )?.[1] ?? '';
+  ) ?? [];
 
 function classify(path, workflows) {
   // Only a workflow library can treat unrelated, standalone bodies as independent.
@@ -140,8 +140,39 @@ function readRules() {
   });
 }
 
-function changedFiles() {
-  if (process.env.GITHUB_EVENT_NAME !== 'pull_request') return [];
+const git = (...args) =>
+  execFileSync('git', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+
+function readBases(hasExclusions) {
+  const input = process.env['INPUT_EXCLUDE-BASES'];
+  if (!input) return [];
+  const bases = JSON.parse(input);
+  // Git accepts pattern characters and names that GitHub reserves for refs
+  // and object IDs. Allow simple literal names, then check Git's branch rules.
+  if (
+    !Array.isArray(bases) ||
+    !bases.length ||
+    bases.some(
+      (base) =>
+        typeof base !== 'string' ||
+        !/^[\p{L}\p{M}\p{N}._/-]+$/u.test(base) ||
+        base.startsWith('refs/') ||
+        /^[a-f0-9]{40}$/i.test(base)
+    )
+  ) {
+    throw new Error(
+      'exclude-bases must be a non-empty JSON array of literal branch names'
+    );
+  }
+  if (!hasExclusions) {
+    throw new Error('exclude-bases requires at least one path in exclude');
+  }
+  for (const base of bases) git('check-ref-format', '--branch', base);
+  return bases;
+}
+
+function pullRequestChanges(bases) {
+  if (process.env.GITHUB_EVENT_NAME !== 'pull_request') return;
   const { pull_request: pr } = JSON.parse(
     readFileSync(process.env.GITHUB_EVENT_PATH, 'utf8')
   );
@@ -153,16 +184,20 @@ function changedFiles() {
       (ref) => typeof ref === 'string' && /^[a-f0-9]{40}$/.test(ref)
     )
   )
-    return [];
-  const git = (...args) =>
-    execFileSync('git', args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    return;
   // A stale event, a head-only checkout and a shallow checkout without the
   // merge parents all need a full run. Avoid API pagination and rename limits.
   if (
     git('show', '-s', '--format=%H %P', 'HEAD').toString().trim() !==
     [sha, base, head].join(' ')
   )
-    return [];
+    return;
+  const eligible =
+    bases.includes(pr.base.ref) &&
+    pr.base.ref === process.env.GITHUB_BASE_REF &&
+    (pr.merge_commit_sha === undefined || pr.merge_commit_sha === sha) &&
+    revision !== '' &&
+    /\.ya?ml$/.test(caller);
   const diff = git(
     'diff',
     '--raw',
@@ -170,6 +205,8 @@ function changedFiles() {
     '--no-renames',
     '--no-ext-diff',
     '--ignore-submodules=none',
+    // A configured relative diff can hide changes above the working directory.
+    ...(eligible ? ['--no-relative'] : []),
     base,
     sha,
     '--'
@@ -177,7 +214,7 @@ function changedFiles() {
   const entries = new TextDecoder('utf-8', { fatal: true })
     .decode(diff)
     .split('\0');
-  if (entries.pop() !== '' || entries.length % 2 !== 0) return [];
+  if (entries.pop() !== '' || entries.length % 2 !== 0) return;
   const files = [];
   for (let i = 0; i < entries.length; i += 2) {
     // A symlink, executable, submodule or type change can affect other jobs.
@@ -187,10 +224,20 @@ function changedFiles() {
       ) ||
       /[\r\n\\]/.test(entries[i + 1])
     )
-      return [];
+      return;
     files.push(entries[i + 1]);
   }
-  return files;
+  return { files, applied: eligible && files.length > 0 };
+}
+
+function readChanges(bases) {
+  try {
+    return pullRequestChanges(bases);
+  } catch {
+    console.log(
+      '::notice::Cannot establish the complete change set. Running all jobs.'
+    );
+  }
 }
 
 // Planned jobs that the exclusions rule out. Each list has to cover the whole
@@ -212,19 +259,15 @@ function unaffected(rules, files, plan) {
 }
 
 const rules = readRules();
+const hasExclusions = rules.some(({ excluded }) => excluded.length);
+const bases = readBases(hasExclusions);
 const active = rules.filter(({ eligible }) => eligible);
 if (!active.length) throw new Error('No CI job is eligible for this event');
 const mode = process.env.INPUT_MODE ?? 'shadow';
 if (!['select', 'shadow'].includes(mode))
   throw new Error('Expected select or shadow');
-let files = [];
-try {
-  files = changedFiles();
-} catch {
-  console.log(
-    '::notice::Cannot establish the complete change set. Running all jobs.'
-  );
-}
+const { files = [], applied = false } =
+  readChanges(mode === 'select' ? bases : []) ?? {};
 
 const full = Object.fromEntries(
   rules.map(({ id, eligible }) => [id, eligible])
@@ -257,17 +300,17 @@ const proposed =
   complete && selected.size > 0
     ? Object.fromEntries(rules.map(({ id }) => [id, selected.has(id)]))
     : full;
-const jobs = mode === 'select' ? proposed : full;
 console.log(`CI plan (${mode}): ${JSON.stringify(proposed)}`);
 
-// Exclusions only report, in both modes. Applying them would need a mode that
-// each caller opts in to.
 const candidate = { ...proposed };
-if (rules.some(({ excluded }) => excluded.length)) {
+if (hasExclusions) {
   const ids = unaffected(rules, files, proposed);
   for (const id of ids) candidate[id] = false;
-  console.log(`CI plan exclude (shadow): ${JSON.stringify(ids)}`);
+  console.log(
+    `CI plan exclude (${applied ? 'applied' : 'shadow'}): ${JSON.stringify(ids)}`
+  );
 }
+const jobs = mode === 'shadow' ? full : applied ? candidate : proposed;
 appendFileSync(
   process.env.GITHUB_OUTPUT,
   `jobs=${JSON.stringify(jobs)}\nproposed=${JSON.stringify(candidate)}\n`
