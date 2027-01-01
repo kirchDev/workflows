@@ -1,5 +1,11 @@
 # Changelog
 
+# 0.32.0 (2027-01-01)
+
+## Features
+
+- apply CI exclusions on selected pull request bases
+
 # 0.31.1 (2026-12-31)
 
 ## Performance
